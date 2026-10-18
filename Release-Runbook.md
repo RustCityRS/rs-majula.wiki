@@ -1,4 +1,4 @@
-# rs-majula Release Runbook
+# Overview
 
 A full release puts the latest `main` on both servers, db (database, ether, website) and us-east (worlds 10 to 13), with no downtime: worlds restart one at a time.
 
