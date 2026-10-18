@@ -1,0 +1,151 @@
+# rs-majula Release Runbook
+
+A full release puts the latest `main` on both servers, db (database, ether, website) and us-east (worlds 10 to 13), with no downtime: worlds restart one at a time.
+
+## Before you start
+
+Every release needs these four things true first:
+
+- [ ] The code is merged to `main` and CI passes on rev 289. Build from a clean checkout: `git checkout main && git pull`.
+- [ ] A release name, one higher than the last, e.g. `V=v0.1.14`. Set the same `V` in every terminal and SSH session below.
+- [ ] Any new migration in `rs-db/migrations` is backward compatible: worlds still on the old release run against the new schema until they restart.
+- [ ] Anything outside the package (systemd units, `/etc/rs-majula/*.env`, nginx) that the release needs is noted, and gets applied before step 4.
+
+`db` and `us-east` below are the Tailscale names, reached as `ssh deploy@db` and `ssh deploy@us-east`.
+
+## 1. Build on your PC
+
+In Git Bash at the repo root, build Linux binaries in Docker, package them with the game content, website files and Grafana config, and copy the package to both servers:
+
+```bash
+V=v0.1.14
+MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src \
+  -e REV=289 -e RUSTFLAGS="-C target-cpu=x86-64-v3" -e CARGO_TARGET_DIR=/src/target/linux \
+  rust:1 cargo build --release -p rs-server -p rs-web
+
+rm -rf pkg && mkdir -p pkg/content pkg/public pkg/web
+cp target/linux/release/rs-server target/linux/release/rs-web pkg/
+cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 pkg/public/ && cp -r deploy/grafana pkg/
+cp -r rs-web/templates rs-web/public rs-web/worlds.json pkg/web/
+tar -czf rs-majula-$V.tar.gz -C pkg .
+tar -czf rs-ether-src.tar.gz --exclude=_build --exclude=deps rs-ether
+
+for h in db us-east; do scp rs-majula-$V.tar.gz deploy@$h:~; done
+scp rs-ether-src.tar.gz deploy@db:~
+```
+
+## 2. Build the ether release on db
+
+Ether ships as an Erlang release built on db, which has Erlang and Elixir installed. On db:
+
+```bash
+V=v0.1.14
+rm -rf ~/rs-ether && tar -xzf ~/rs-ether-src.tar.gz -C ~
+cd ~/rs-ether && MIX_ENV=prod mix deps.get && MIX_ENV=prod mix release --overwrite
+tar -czf ~/rs-ether-$V.tar.gz -C _build/prod/rel rs_ether
+```
+
+Then on your PC, relay it to us-east, where the worlds run it:
+
+```bash
+scp deploy@db:~/rs-ether-$V.tar.gz .
+scp rs-ether-$V.tar.gz deploy@us-east:~
+```
+
+## 3. Unpack on both servers
+
+Each release gets its own folder under `/opt/rs-majula/releases`; nothing running changes until step 4 points `current` at it.
+
+On **us-east**:
+
+```bash
+V=v0.1.14; R=/opt/rs-majula/releases/$V
+sudo mkdir -p $R/rs-ether
+sudo tar -xzf ~/rs-majula-$V.tar.gz -C $R
+sudo chmod +x $R/rs-server $R/rs-web     # Windows-made tarballs lose the executable flag
+sudo tar -xzf ~/rs-ether-$V.tar.gz -C $R/rs-ether --strip-components=1
+sudo chown -R rs:rs $R
+```
+
+On **db** (it keeps the production `worlds.json` outside the package):
+
+```bash
+V=v0.1.14; R=/opt/rs-majula/releases/$V
+sudo mkdir -p $R
+sudo tar -xzf ~/rs-majula-$V.tar.gz -C $R
+sudo chmod +x $R/rs-server $R/rs-web
+sudo cp /etc/rs-majula/worlds.json $R/web/worlds.json
+sudo chown -R rs:rs $R
+```
+
+## 4. Migrate, switch, restart
+
+Migrations go first, then both servers switch to the new release, then the worlds restart one at a time so a members and a free world are always up.
+
+**Migrations** (only if the release adds any), on us-east. Running worlds keep working on the new schema:
+
+```bash
+sudo systemd-run --pipe --wait -p User=rs -p WorkingDirectory=/opt/rs-majula/releases/$V \
+  -p EnvironmentFile=/etc/rs-majula/common.env /opt/rs-majula/releases/$V/rs-server migrate
+```
+
+**Switch.** On db, the website restarts onto the new release straight away:
+
+```bash
+sudo ln -sfn /opt/rs-majula/releases/$V /opt/rs-majula/current
+sudo systemctl restart rs-web
+```
+
+On us-east, running worlds stay on the old release until they restart; the Grafana config is reloaded in case it changed:
+
+```bash
+sudo ln -sfn /opt/rs-majula/releases/$V /opt/rs-majula/current
+sudo cp /opt/rs-majula/current/grafana/config.alloy /etc/alloy/config.alloy && sudo systemctl reload alloy
+```
+
+**Restart the worlds**, on us-east, in the order 10, 12, 11, 13 (members, free, members, free). Each restart saves and logs out that world's players; the loop waits for the world to tick again before moving on, and stops if one doesn't come back within 5 minutes:
+
+```bash
+for n in 10 12 11 13; do
+  sudo systemctl restart rs-world@$n
+  timeout 300 bash -c "until curl -sf http://127.0.0.1:$((8170+n))/metrics | grep -q '^rs_ticks_total [1-9]'; do sleep 2; done" \
+    && echo "world $n is back" || { echo "world $n did not come back: check journalctl -u rs-world@$n"; break; }
+done
+```
+
+To give players a countdown instead, log in as staff on each world and type `::slowreboot 300`: a 5-minute warning, then systemd restarts it.
+
+## 5. Check it worked
+
+The release is done when all of these hold:
+
+- [ ] `https://rustcity.org` world select shows all 4 worlds online, members and free labelled right.
+- [ ] Both servers point at the new release: `readlink /opt/rs-majula/current` ends in `$V`.
+- [ ] On us-east, every world restarted since the switch and logged no errors:
+
+```bash
+systemctl status 'rs-world@*' --no-pager | grep -E 'rs-world@|Active:'
+journalctl -u 'rs-world@*' --since -15min -o cat | grep -E '"level":"(ERROR|WARN)"'
+```
+
+- [ ] Grafana's rs-majula dashboard shows 4 worlds up, tick times back to normal, and nothing new under Warnings and errors.
+- [ ] You can log in to one members and one free world and walk around.
+
+## Rollback
+
+Point `current` back at the previous release and restart; old releases stay on disk for this. Migrations are not undone, which is why they must be backward compatible.
+
+On **us-east** (restarts every world at once, quickest when something is broken):
+
+```bash
+ls /opt/rs-majula/releases                         # pick the previous one
+sudo ln -sfn /opt/rs-majula/releases/<previous> /opt/rs-majula/current
+sudo systemctl restart 'rs-world@*'
+```
+
+On **db**:
+
+```bash
+sudo ln -sfn /opt/rs-majula/releases/<previous> /opt/rs-majula/current
+sudo systemctl restart rs-web
+```
