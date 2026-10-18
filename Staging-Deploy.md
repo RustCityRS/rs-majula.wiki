@@ -1,4 +1,4 @@
-# rs-majula Staging Deploy
+# Overview
 
 To try local changes on the staging servers (db and us-east), build your working tree as it is, uncommitted, under the version already running, `v0.1.13`, and swap it in. Players are testers, so everything restarts at once.
 
