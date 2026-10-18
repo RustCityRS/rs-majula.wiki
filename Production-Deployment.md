@@ -1,0 +1,662 @@
+# rs-majula Production Deployment Plan
+
+Oct 18, 2026 · @TMPNSBT
+
+## Overview
+
+Production is 1 domain, 2 Linux servers and 4 worlds: db runs Postgres and the website, and us-east runs worlds 1-4: worlds 1-2 members, worlds 3-4 free-to-play. The two code fixes this needed (`--members false` and real client IPs behind a proxy) are done.
+
+&#91;embedded content: production topology · 3 servers, 8 worlds\]
+
+Players only ever touch Cloudflare on port 443; nginx on db and us-east hands traffic to the local process, and everything server-to-server (database, ether mesh) stays on the private Tailscale network.
+
+## Step 1: Buy the domain
+
+Buy a `.org` at [Porkbun](https://porkbun.com) and point its DNS at a free Cloudflare account. Porkbun's free WHOIS privacy lists its own privacy company instead of you, so your name, address and state stay out of public lookups. Cloudflare Registrar would show your state (its public records only redact the rest). Cloudflare's free proxy then hides your server IPs, which matters because private servers attract DDoS attacks. `rustcity.org` is the domain used throughout this plan.
+
+1. Create a Porkbun account and turn on two-factor auth.
+2. Search your name and buy the `.org`. At checkout, confirm **WHOIS Privacy** is enabled (free, on by default), leave the **Organization** field blank, and turn on **auto-renew**.
+3. Create a Cloudflare account at dash.cloudflare.com with two-factor auth. Choose **Add a site**, enter the domain, pick the **Free** plan, and note the two nameservers it gives you.
+4. In Porkbun, open **Domain Management** for the domain. If **DNSSEC** is on, turn it off first, or the domain can stop resolving during the switch. Then replace the **Authoritative Nameservers** with Cloudflare's two.
+5. Wait for Cloudflare's "site is active" email, usually within an hour and at most 48 hours. Then turn on **DNSSEC** in Cloudflare and paste the DS record it shows into Porkbun's DNSSEC settings.
+6. In Cloudflare under **SSL/TLS**, set mode to **Full (strict)**, turn on **Always Use HTTPS**, and set **Minimum TLS Version** to 1.2.
+7. Check the public record at `lookup.icann.org`: it should show Porkbun's privacy service, not your name or state.
+8. Don't add DNS records yet. You need server IPs first (Step 6 lists every record).
+
+The names you will create:
+
+| Hostname | Points at | Cloudflare proxy | Serves |
+| --- | --- | --- | --- |
+| `rustcity.org`, `www` | db | On (orange cloud) | Website, registration, world select |
+| `w1` to `w4.rustcity.org` | us-east | On | Worlds 1-4: web client page + its WebSocket |
+
+Cloudflare's free proxy only carries HTTP, HTTPS and WebSocket on standard ports, not raw TCP. The browser client works through it. The stock desktop Java client connects over raw TCP on port 43594+, so it is left out at launch (see the open questions).
+
+## Step 2: Rent two Linux servers
+
+Rent two Ubuntu 24.04 Droplets from [DigitalOcean](https://www.digitalocean.com/pricing/droplets): db for the database and website, us-east for the four worlds. Both in US East.
+
+| Server | Region | Plan | Runs |
+| --- | --- | --- | --- |
+| db | New York (`nyc1`) | Basic, 2 vCPU, 4 GB ($24) | Postgres 17, rs-web, nginx, ether release builds |
+| us-east | Atlanta (`atl1`) | 4 vCPU, 4 GB | Worlds 1-4 (nodes 10-13), nginx |
+
+Each world runs a single-threaded game loop on a fixed tick, so four worlds on four vCPUs gives each loop a core. Dedicated vCPUs (CPU-Optimized) avoid tick stalls from noisy neighbours; consider moving us-east to one if worlds lag. The database needs little, well under 1 GB of RAM. db is too small for the optimized Rust release build, so Step 4 builds on your PC. Skip DigitalOcean's Managed Database add-on: it requires TLS, which `rs-db` doesn't support.
+
+### Set up db and us-east
+
+Create each Droplet in the DigitalOcean dashboard (**Create → Droplets**): **Ubuntu 24.04 (LTS) x64**, the region and plan above, your SSH key, hostname `db` / `us-east`, **IPv4 + IPv6** on, **Monitoring** and **Backups** (weekly) ticked, tag `rs`.
+
+Then do all of this on db, and again on us-east, from your PC:
+
+```bash
+ssh root@<droplet-ip>
+```
+
+```bash
+# make your login user (press Enter through the name/room/phone questions)
+adduser --gecos "" deploy && usermod -aG sudo deploy
+rsync --archive --chown=deploy:deploy ~/.ssh /home/deploy
+```
+
+In a **second** terminal, check `ssh deploy@<droplet-ip>` works before going on. Then, back as root:
+
+```bash
+# no root login, no passwords over SSH
+printf 'PermitRootLogin no\nPasswordAuthentication no\n' > /etc/ssh/sshd_config.d/00-hardening.conf
+sshd -t && systemctl restart ssh
+sshd -T | grep -E 'permitrootlogin|passwordauthentication'   # both should say "no"
+
+# updates + automatic security updates
+apt update && apt full-upgrade -y && apt install -y unattended-upgrades fail2ban
+
+# the user that owns and runs the game files
+useradd --system --create-home --home-dir /opt/rs-majula rs
+
+# private network between your servers and your PC
+curl -fsSL https://tailscale.com/install.sh | sh
+tailscale up                # opens a login link: approve it in your browser
+tailscale ip -4             # this box's 100.x address
+```
+
+**Then on your Windows PC** (the server block above only sets up the server): install [Tailscale for Windows](https://tailscale.com/download/windows), sign in with the same account, then in Command Prompt:
+
+```
+tailscale status          # must list db and us-east
+ssh deploy@db
+```
+
+Once that works for both servers, delete DigitalOcean's default SSH (port 22) firewall rule. From then on you reach the servers only through Tailscale.
+
+### Firewall (DigitalOcean Cloud Firewall, applied to the `rs` tag)
+
+Create it under **Networking → Firewalls**, apply it to the tag `rs` so both Droplets get it, and add only these inbound rules. Outbound can stay open.
+
+| Port | From | Why |
+| --- | --- | --- |
+| 443/tcp | [Cloudflare IP ranges](https://www.cloudflare.com/ips/) only | HTTPS + WebSocket through the proxy |
+| 41641/udp | Anywhere | Tailscale direct connections |
+| Everything else | Blocked | SSH, Postgres (5432), EPMD (4369), ether (9100-9110) and world ports (8080-8087) are reached only over Tailscale or localhost |
+
+Locking 443 to Cloudflare's ranges means nobody can find and attack your real server IPs directly. Keep a DigitalOcean web console session handy the first time you close SSH to the internet: if Tailscale isn't up yet, the console is your way back in.
+
+## Step 3: Set up the database
+
+Run one Postgres 17 on db, reachable only over Tailscale. All 4 worlds and the website share it. Self-hosting is the right call here: `rs-db` builds `sqlx` without a TLS feature, so it can't talk to a managed database over the public internet safely; a private Tailscale link does the encryption instead.
+
+On db (`ssh deploy@db`):
+
+```bash
+# Postgres 17 from the official repo
+sudo apt install -y postgresql-common
+sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+sudo apt install -y postgresql-17
+
+# the three shared secrets: save all three in a password manager
+openssl rand -hex 32   # RS_DB_PASS
+openssl rand -hex 32   # RS_PEPPER  (website and every world must match)
+openssl rand -hex 32   # RS_COOKIE  (every world must match)
+
+# database + login (paste RS_DB_PASS in place of <RS_DB_PASS>)
+sudo -u postgres psql -c "CREATE ROLE rs_majula LOGIN PASSWORD '<RS_DB_PASS>';"
+sudo -u postgres psql -c "CREATE DATABASE rs_majula OWNER rs_majula;"
+
+# accept connections from the Tailscale network only (the cloud firewall blocks 5432 from the internet)
+sudo sed -i "s/^#\?listen_addresses.*/listen_addresses = '*'/" /etc/postgresql/17/main/postgresql.conf
+echo "host rs_majula rs_majula 100.64.0.0/10 scram-sha-256" | sudo tee -a /etc/postgresql/17/main/pg_hba.conf
+sudo systemctl restart postgresql
+```
+
+The schema is applied later from us-east, once the server is installed (end of Step 4).
+
+### Backups
+
+Nightly dump to DigitalOcean Spaces, kept 14 days on the box and 30 days off it. First, in the DigitalOcean dashboard: **Spaces Object Storage → Create Bucket** in `nyc3`, private, with a unique name (below: `rustcity-backups`), then **API → Spaces Keys → Generate New Key**.
+
+On db:
+
+```bash
+sudo apt install -y rclone
+sudo mkdir -p /root/.config/rclone
+sudo tee /root/.config/rclone/rclone.conf >/dev/null <<'EOF'
+[spaces]
+type = s3
+provider = DigitalOcean
+access_key_id = <SPACES_KEY>
+secret_access_key = <SPACES_SECRET>
+endpoint = nyc3.digitaloceanspaces.com
+acl = private
+EOF
+sudo chmod 600 /root/.config/rclone/rclone.conf
+
+sudo tee /usr/local/bin/pg-backup.sh >/dev/null <<'EOF'
+#!/bin/sh
+set -e
+f=/var/backups/rs_majula-$(date +%F).dump
+runuser -u postgres -- pg_dump -Fc rs_majula > "$f"
+rclone copy "$f" spaces:rustcity-backups/daily/
+rclone delete --min-age 30d spaces:rustcity-backups/daily/
+find /var/backups -name 'rs_majula-*.dump' -mtime +14 -delete
+touch /var/backups/.last-success
+EOF
+sudo chmod 700 /usr/local/bin/pg-backup.sh
+
+sudo tee /etc/systemd/system/pg-backup.service >/dev/null <<'EOF'
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/pg-backup.sh
+EOF
+sudo tee /etc/systemd/system/pg-backup.timer >/dev/null <<'EOF'
+[Timer]
+OnCalendar=*-*-* 04:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+sudo systemctl daemon-reload && sudo systemctl enable --now pg-backup.timer
+
+# run one now and check it landed
+sudo systemctl start pg-backup.service && sudo rclone ls spaces:rustcity-backups/daily/
+```
+
+Test a restore (before launch, then monthly):
+
+```bash
+sudo -u postgres createdb restore_test
+sudo -u postgres pg_restore -d restore_test /var/backups/rs_majula-$(date +%F).dump
+sudo -u postgres psql restore_test -c 'SELECT count(*) FROM players;'
+sudo -u postgres dropdb restore_test
+```
+
+Droplet backups (ticked when creating db) are the last resort. Point-in-time recovery with [pgBackRest](https://pgbackrest.org/) is a phase-2 addition.
+
+## Step 4: Run the worlds headless on Linux
+
+Each world is one `rs-server` process run by systemd with `--no-tui`, logging to the journal; all four on us-east. World `N` is node `N + 9`, and every port is derived from the node id.
+
+| World | Node | Type | HTTP (local) | Metrics (local) | Game TCP | JAGGRAB |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 10 | Members | 8080 | 8180 | 43594 | 43710 |
+| 2 | 11 | Members | 8081 | 8181 | 43595 | 43711 |
+| 3 | 12 | Free-to-play | 8082 | 8182 | 43596 | 43712 |
+| 4 | 13 | Free-to-play | 8083 | 8183 | 43597 | 43713 |
+
+JAGGRAB is pinned to `43700 + node` on purpose. Its default is game port + 1, which is the next world's game port, so two worlds on one box would fight over it.
+
+### Code status
+
+- **Fixed:** `--members` was a flag that could only be `true`, so free-to-play worlds couldn't start. It now takes a value: `--members false`.
+- **Fixed:** the world server applied its per-IP limits (2 game, 16 HTTP connections in release) to the raw socket address, so behind nginx every player looked like `127.0.0.1` and a world would admit 2 players total. New option `--real-ip-header x-real-ip` reads the client IP that nginx forwards and uses it for the HTTP limit, the game-connection limit and login rate limiting. Tested locally: 6 WebSockets with one forwarded IP hit the limit, 6 with distinct IPs were all admitted.
+- **Added:** `--log-format json`, `--no-log-file` and a Prometheus `/metrics` endpoint on `127.0.0.1:8170 + node` (tick time, players, connections, memory), plus `deploy/grafana` (Alloy config, dashboard, alert queries). Tested end to end with Alloy, Prometheus and Loki, including the journal pickup of `rs-world@<node>` units under systemd. Uncommitted on `feat/website`; the world unit's flags need it, or `rs-server` refuses to start.
+- **Added:** the website serves Prometheus metrics on `127.0.0.1:8160` (requests by route and status, response times, registrations), takes `--log-format json`, and finishes open requests on SIGTERM. `deploy/grafana/web.alloy` ships it from db, and the dashboard has a Website row. Tested locally against a running `rs-web`; uncommitted on `feat/website`.
+- Both changes are uncommitted on `feat/website`, with README updates and unit tests.
+
+### Build on your PC
+
+In Git Bash, from the repo root. The repo's `rs-web/worlds.json` stays your local dev list; production uses its own copy on db (Step 6b).
+
+```bash
+V=v0.1.13    # any name for this release
+MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src \
+  -e REV=289 -e RUSTFLAGS="-C target-cpu=x86-64-v3" -e CARGO_TARGET_DIR=/src/target/linux \
+  rust:1 cargo build --release -p rs-server -p rs-web
+
+# package: binaries + game assets + website files
+rm -rf pkg && mkdir -p pkg/content pkg/public pkg/web
+cp target/linux/release/rs-server target/linux/release/rs-web pkg/
+cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 pkg/public/ && cp -r deploy/grafana pkg/
+cp -r rs-web/templates rs-web/public rs-web/worlds.json pkg/web/
+tar -czf rs-majula-$V.tar.gz -C pkg .
+
+# ether source, built on db next
+tar -czf rs-ether-src.tar.gz --exclude=_build --exclude=deps rs-ether
+
+for h in db us-east; do scp rs-majula-$V.tar.gz deploy@$h:~; done
+scp rs-ether-src.tar.gz deploy@db:~
+```
+
+The portable `x86-64-v3` CPU target replaces `.cargo/config.toml`'s `target-cpu=native`, so one build runs on db and us-east.
+
+### Build the ether release, on db
+
+Erlang releases must be built on the OS they run on. `rs-ether` needs Elixir 1.15+, newer than Ubuntu's apt package, so it comes from [mise](https://mise.jdx.dev/).
+
+```bash
+# once: Erlang + Elixir (compiling Erlang takes ~15 minutes)
+sudo apt install -y build-essential autoconf libssl-dev libncurses-dev unzip
+curl https://mise.run | sh
+echo 'eval "$(~/.local/bin/mise activate bash)"' >> ~/.bashrc && source ~/.bashrc
+mise use -g erlang@27 elixir@1.17
+
+# every release
+V=v0.1.13
+rm -rf ~/rs-ether && tar -xzf ~/rs-ether-src.tar.gz -C ~
+cd ~/rs-ether && MIX_ENV=prod mix deps.get && MIX_ENV=prod mix release --overwrite
+tar -czf ~/rs-ether-$V.tar.gz -C _build/prod/rel rs_ether
+```
+
+Back on your PC, pass it on to us-east:
+
+```bash
+scp deploy@db:~/rs-ether-$V.tar.gz .
+scp rs-ether-$V.tar.gz deploy@us-east:~
+```
+
+### Install the release, on db and us-east
+
+On **us-east**:
+
+```bash
+V=v0.1.13; R=/opt/rs-majula/releases/$V
+sudo mkdir -p $R/rs-ether
+sudo tar -xzf ~/rs-majula-$V.tar.gz -C $R
+sudo chmod +x $R/rs-server $R/rs-web     # Windows-made tarballs lose the executable flag
+sudo tar -xzf ~/rs-ether-$V.tar.gz -C $R/rs-ether --strip-components=1
+sudo chown -R rs:rs $R && sudo ln -sfn $R /opt/rs-majula/current
+```
+
+On **db** (the `cp` line only once Step 6b has created the world list):
+
+```bash
+V=v0.1.13; R=/opt/rs-majula/releases/$V
+sudo mkdir -p $R
+sudo tar -xzf ~/rs-majula-$V.tar.gz -C $R
+sudo chmod +x $R/rs-server $R/rs-web
+sudo cp /etc/rs-majula/worlds.json $R/web/worlds.json
+sudo chown -R rs:rs $R && sudo ln -sfn $R /opt/rs-majula/current
+```
+
+### Configure and start the worlds, on us-east
+
+Shared settings. Paste your three secrets from Step 3 in place of the `<...>` values; the Tailscale addresses fill themselves in:
+
+```bash
+sudo mkdir -p /etc/rs-majula
+U=$(tailscale ip -4)
+sudo tee /etc/rs-majula/common.env >/dev/null <<EOF
+RS_DB_HOST=$(tailscale ip -4 db)
+RS_DB_NAME=rs_majula
+RS_DB_USER=rs_majula
+RS_DB_PASS=<RS_DB_PASS>
+RS_PEPPER=<RS_PEPPER>
+RS_COOKIE=<RS_COOKIE>
+RS_NODE_HOST=$U
+RS_CLUSTER_HOSTS=world10@$U,world11@$U,world12@$U,world13@$U
+RS_ETHER_RELEASE=/opt/rs-majula/current/rs-ether
+ERL_AFLAGS=-kernel inet_dist_listen_min 9100 inet_dist_listen_max 9110
+EOF
+sudo cat /etc/rs-majula/common.env   # check every 100.x address is filled in
+```
+
+One file per world (members flag + JAGGRAB port):
+
+```bash
+for n in 10 11; do printf 'MEMBERS=true\nJAGGRAB_PORT=%s\n' $((43700+n)) | sudo tee /etc/rs-majula/world-$n.env; done
+for n in 12 13; do printf 'MEMBERS=false\nJAGGRAB_PORT=%s\n' $((43700+n)) | sudo tee /etc/rs-majula/world-$n.env; done
+sudo chmod 600 /etc/rs-majula/*.env
+```
+
+The service, one template for all eight worlds:
+
+```bash
+sudo tee /etc/systemd/system/rs-world@.service >/dev/null <<'EOF'
+[Unit]
+Description=rs-majula world node %i
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+User=rs
+WorkingDirectory=/opt/rs-majula/current
+EnvironmentFile=/etc/rs-majula/common.env
+EnvironmentFile=/etc/rs-majula/world-%i.env
+ExecStart=/opt/rs-majula/current/rs-server --no-tui --host 127.0.0.1 --node-id %i --members ${MEMBERS} --jaggrab-port ${JAGGRAB_PORT} --real-ip-header x-real-ip --log-format json --no-log-file
+KillSignal=SIGINT
+TimeoutStopSec=90
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+```
+
+`KillSignal=SIGINT` triggers the graceful shutdown (every player saved). `--host 127.0.0.1` keeps world ports off the internet, so nginx is the only way in; that is also what makes trusting `X-Real-IP` safe.
+
+`--log-format json --no-log-file` sends each world's log only to the journal, one JSON line per event, which Alloy ships to Grafana Cloud (below). The four worlds share a working directory, so a log file there would collide. Each world also serves metrics on `127.0.0.1`, port `8170 + node` (the table above), which the firewall never exposes.
+
+Create the database tables, **once, on us-east only** (and again for any release with new migrations):
+
+```bash
+sudo systemd-run --pipe --wait -p User=rs -p WorkingDirectory=/opt/rs-majula/current \
+  -p EnvironmentFile=/etc/rs-majula/common.env /opt/rs-majula/current/rs-server migrate
+```
+
+Start and watch:
+
+```bash
+sudo systemctl enable --now rs-world@10 rs-world@11 rs-world@12 rs-world@13
+systemctl status 'rs-world@*' --no-pager
+sudo journalctl -u rs-world@10 -f      # Ctrl+C stops watching, not the world
+```
+
+### Grafana Cloud on us-east and db
+
+Grafana Alloy on us-east ships every `rs-world@<node>` journal and the worlds' metrics, plus the host's CPU, RAM and disk, to Grafana Cloud's free tier. Its config comes in the release as `grafana/config.alloy` and already lists worlds 10 to 13.
+
+On grafana.com, open your stack: **Prometheus → Details** gives the remote write URL and username, **Loki → Details** the URL and username, and **Access Policies** makes a token with `metrics:write` and `logs:write`. Then on us-east:
+
+```bash
+sudo mkdir -p /etc/apt/keyrings
+wget -q -O - https://apt.grafana.com/gpg.key | gpg --dearmor | sudo tee /etc/apt/keyrings/grafana.gpg > /dev/null
+echo "deb [signed-by=/etc/apt/keyrings/grafana.gpg] https://apt.grafana.com stable main" | sudo tee /etc/apt/sources.list.d/grafana.list
+sudo apt-get update && sudo apt-get install -y alloy
+sudo cp /opt/rs-majula/current/grafana/config.alloy /etc/alloy/config.alloy
+sudo tee -a /etc/default/alloy >/dev/null <<'EOF'
+GRAFANA_PROM_URL=<Prometheus remote write URL, ending /api/prom/push>
+GRAFANA_PROM_USER=<Prometheus username>
+GRAFANA_LOKI_URL=<Loki URL>/loki/api/v1/push
+GRAFANA_LOKI_USER=<Loki username>
+GRAFANA_CLOUD_TOKEN=<token>
+EOF
+sudo chmod 640 /etc/default/alloy
+sudo systemctl enable alloy && sudo systemctl restart alloy
+journalctl -u alloy -f      # no level=error lines after a minute
+```
+
+On **db**, run the same block with one change: its `cp` line copies `web.alloy` instead, which ships the `rs-web.service` journal, the website's metrics on `127.0.0.1:8160` (requests, response times, registrations) and the host. The `/etc/default/alloy` values are the same.
+
+```bash
+sudo cp /opt/rs-majula/current/grafana/web.alloy /etc/alloy/config.alloy
+```
+
+In Grafana, **Dashboards → New → Import** and upload `deploy/grafana/dashboard.json` from the repo, then pick the stack's Prometheus and Loki data sources at the top. It shows each world's tick time, players, connections and memory, both hosts, the logs, and a Website row (requests, response times, registrations and the website's logs). To update it later, import the new file again and choose to overwrite. The alerts are in Monitoring.
+
+## Step 5: Connect the worlds to each other
+
+The worlds share data two ways: the database on db (accounts, saves, session ownership, the heartbeat the website reads), reached over Tailscale; and an ether cluster of the 4 world nodes on us-east, which carries friends and private messages. **Login is gated on ether:** a world whose sidecar is down reports "login server offline".
+
+- **Database (db):** accounts, saves, session ownership (`players.online_node` stops two worlds holding the same player), per-IP login failures, and each world's heartbeat in `world_status`, which the website reads for player counts.
+- **Ether cluster:** each world spawns its own `rs-ether` sidecar from the release (`RS_ETHER_RELEASE`), named `world<node>@<RS_NODE_HOST>`. The sidecars mesh using `RS_CLUSTER_HOSTS` and the shared `RS_COOKIE`, and carry cross-world social features (friends, private messages). **Login is gated on ether:** a world whose sidecar is down reports "login server offline".
+
+What has to be true for the mesh to form:
+
+1. `RS_CLUSTER_HOSTS` lists all 4 nodes at us-east's Tailscale address, and `RS_NODE_HOST` is that same address (Step 4 fills both in).
+2. `RS_COOKIE` is the same for all 4. Anyone holding it who can reach a node can run code on it, so treat it like a root password.
+3. EPMD (4369) and ports 9100-9110 stay off the internet: the cloud firewall only opens 443.
+
+Check, from your PC:
+
+```bash
+ssh -t deploy@us-east "sudo journalctl -u 'rs-world@*' --since '10 min ago' | grep -i ether"
+```
+
+Check it end to end before opening the doors: register two accounts on the website, log one into world 1 and one into world 3, add each other as friends, and send a private message both ways. Then log out of world 1, log into world 2, and confirm the world-hop delay and that the save carried over.
+
+## Step 6: Website, DNS records and TLS
+
+nginx on db and us-east terminates HTTPS with one Cloudflare Origin Certificate and forwards to the local process: `rs-web` on db, and each world's HTTP port on us-east. The browser loads a world's page from `https://wN.rustcity.org`, and the web client then opens `wss://` back to that same host, so each world needs its own HTTPS name.
+
+### 6a. Certificate (once)
+
+In Cloudflare: **SSL/TLS → Origin Server → Create Certificate**, hostnames `rustcity.org` and `*.rustcity.org`, validity 15 years. Keep the page open: it shows the certificate and private key once. Then run this on **db**, and again on **us-east** (same certificate and key on both):
+
+```bash
+sudo apt install -y nginx
+sudo rm -f /etc/nginx/sites-enabled/default
+sudo mkdir -p /etc/ssl/cloudflare
+sudo nano /etc/ssl/cloudflare/origin.pem   # paste the certificate, then Ctrl+O, Enter, Ctrl+X
+sudo nano /etc/ssl/cloudflare/origin.key   # paste the private key, same keys to save
+sudo chmod 600 /etc/ssl/cloudflare/origin.key
+```
+
+### 6b. Website on db
+
+The production world list lives on db at `/etc/rs-majula/worlds.json`, outside the repo, and every install copies it into the release (Step 4). `portOffset` is only used by the desktop client. On db:
+
+```bash
+sudo mkdir -p /etc/rs-majula
+sudo tee /etc/rs-majula/worlds.json >/dev/null <<'EOF'
+[
+  { "id": 1, "region": "United States", "address": "https://w1.rustcity.org", "members": true,  "portOffset": 0 },
+  { "id": 2, "region": "United States", "address": "https://w2.rustcity.org", "members": true,  "portOffset": 1 },
+  { "id": 3, "region": "United States", "address": "https://w3.rustcity.org", "members": false, "portOffset": 2 },
+  { "id": 4, "region": "United States", "address": "https://w4.rustcity.org", "members": false, "portOffset": 3 }
+]
+EOF
+sudo cp /etc/rs-majula/worlds.json /opt/rs-majula/current/web/worlds.json
+```
+
+On db, after the tables exist (the migrate step in Step 4). `RS_PEPPER` must match the worlds, or passwords made on the site won't work in game:
+
+```bash
+sudo mkdir -p /etc/rs-majula
+sudo tee /etc/rs-majula/web.env >/dev/null <<'EOF'
+RS_DB_HOST=localhost
+RS_DB_NAME=rs_majula
+RS_DB_USER=rs_majula
+RS_DB_PASS=<RS_DB_PASS>
+RS_PEPPER=<RS_PEPPER>
+EOF
+sudo chmod 600 /etc/rs-majula/web.env
+
+sudo tee /etc/systemd/system/rs-web.service >/dev/null <<'EOF'
+[Unit]
+Description=rs-majula website
+After=network-online.target postgresql.service
+
+[Service]
+User=rs
+WorkingDirectory=/opt/rs-majula/current
+EnvironmentFile=/etc/rs-majula/web.env
+ExecStart=/opt/rs-majula/current/rs-web --host 127.0.0.1 --port 8000 --root web --public-host rustcity.org --https true --real-ip-header cf-connecting-ip --log-format json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload && sudo systemctl enable --now rs-web
+curl -sI http://127.0.0.1:8000 | head -1   # expect HTTP/1.1 200
+```
+
+Trusting `cf-connecting-ip` is safe only because the firewall lets nothing but Cloudflare reach port 443.
+
+`--log-format json` sends the website's log to the journal as one JSON line per event, which Alloy on db ships to Grafana Cloud (Step 4). The website also serves metrics on `127.0.0.1:8160`, which the firewall never exposes. `systemctl restart rs-web` lets open requests finish before it stops.
+
+### 6c. nginx
+
+On db:
+
+```bash
+sudo tee /etc/nginx/sites-available/rustcity.conf >/dev/null <<'EOF'
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name rustcity.org www.rustcity.org;
+    ssl_certificate     /etc/ssl/cloudflare/origin.pem;
+    ssl_certificate_key /etc/ssl/cloudflare/origin.key;
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+    }
+}
+EOF
+sudo ln -sf /etc/nginx/sites-available/rustcity.conf /etc/nginx/sites-enabled/
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+On us-east, one site per world. World `w` listens on local port `8079 + w`:
+
+```bash
+W="1 2 3 4"
+echo 'map $http_upgrade $connection_upgrade { default upgrade; "" close; }' | sudo tee /etc/nginx/conf.d/websocket.conf
+for w in $W; do
+sudo tee /etc/nginx/sites-available/w$w.conf >/dev/null <<EOF
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name w$w.rustcity.org;
+    ssl_certificate     /etc/ssl/cloudflare/origin.pem;
+    ssl_certificate_key /etc/ssl/cloudflare/origin.key;
+
+    location / {
+        proxy_pass http://127.0.0.1:$((8079 + w));
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$connection_upgrade;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$http_cf_connecting_ip;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+    }
+}
+EOF
+sudo ln -sf /etc/nginx/sites-available/w$w.conf /etc/nginx/sites-enabled/
+done
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+### 6d. DNS records (Cloudflare → DNS → Records)
+
+In **Cloudflare** (not DigitalOcean): **DNS → Records → Add record**, once per row, each with **Proxied** on. Only A records are needed; Cloudflare serves IPv6 to visitors itself. Each IPv4 is the public `ipv4` shown next to the Droplet in the DigitalOcean dashboard (not the `100.x` Tailscale address).
+
+| Type | Name | IPv4 address |
+| --- | --- | --- |
+| A | `@` | db's public IPv4 |
+| A | `www` | db's public IPv4 |
+| A | `w1` | us-east's public IPv4 |
+| A | `w2` | us-east's public IPv4 |
+| A | `w3` | us-east's public IPv4 |
+| A | `w4` | us-east's public IPv4 |
+
+Check from your PC:
+
+```bash
+curl -sI https://rustcity.org | head -1          # HTTP/2 200
+curl -sI https://w1.rustcity.org | head -1       # HTTP/2 302 (redirect to the client page)
+```
+
+Then open `https://rustcity.org`: the world select should list 4 worlds, online once each has sent a heartbeat.
+
+## Product deployment plan
+
+Launch in four gated phases: fix the code blockers, stand up the infrastructure, run a closed beta on all 4 worlds, then open registration. No dates are set yet; each phase ends only when its gate passes.
+
+&#91;embedded content: launch phases · 4 phases, 3 gates\]
+
+Phase 1 is all code work on your machine; nothing needs buying until its gate passes.
+
+### Release process (every update after launch)
+
+1. Merge to `main` and wait for CI to pass on rev 289. Pick a release name, e.g. `V=v0.1.14`.
+2. Run Step 4's **Build on your PC**, **Build the ether release** and **Install the release** blocks with the new `V`, but leave out the final `ln -sfn` so nothing switches yet.
+3. If the release adds migrations, apply them first, on us-east. Old worlds keep running on the new schema, so every migration must be backward compatible:
+
+   ```bash
+   sudo systemd-run --pipe --wait -p User=rs -p WorkingDirectory=/opt/rs-majula/releases/$V \
+     -p EnvironmentFile=/etc/rs-majula/common.env /opt/rs-majula/releases/$V/rs-server migrate
+   ```
+4. Switch db and us-east to the new release (the first line on both):
+
+   ```bash
+   sudo ln -sfn /opt/rs-majula/releases/$V /opt/rs-majula/current
+   sudo cp /opt/rs-majula/current/grafana/config.alloy /etc/alloy/config.alloy && sudo systemctl reload alloy     # us-east only
+   sudo cp /opt/rs-majula/current/grafana/web.alloy /etc/alloy/config.alloy && sudo systemctl reload alloy        # db only
+   sudo systemctl restart rs-web     # db only
+   ```
+5. Restart the worlds onto it, one at a time so a members and a free world stay up. Either log in as staff and type `::slowreboot 300` (players get a 5-minute countdown, then systemd restarts the world), or from the shell (no countdown, everyone saved and logged out):
+
+   ```bash
+   sudo systemctl restart rs-world@10
+   ```
+6. Watch until all 4 show online on the world select:
+
+   ```bash
+   systemctl status 'rs-world@*' --no-pager
+   journalctl -u 'rs-world@*' -f
+   ```
+
+**Rollback:** point `current` back at the previous release and restart. Migrations are additive, so the schema needs no rollback. Restore the database (Step 3) only for data corruption.
+
+```bash
+ls /opt/rs-majula/releases                                   # pick the previous one
+sudo ln -sfn /opt/rs-majula/releases/<previous> /opt/rs-majula/current
+sudo systemctl restart 'rs-world@*'                         # us-east
+sudo systemctl restart rs-web                               # db
+```
+
+### Monitoring
+
+| What | How | Alert when |
+| --- | --- | --- |
+| Website and each world page | External uptime checker on `https://rustcity.org` and `w1` to `w4` | Down for 2 minutes |
+| World and website liveness | Grafana alert on `up{job=~"rs-server\|rs-web"}` | Below 1 for 2 minutes |
+| Tick lag | Grafana alert on `increase(rs_tick_overruns_total[5m])` (ticks over 600ms) | Over 5 |
+| Errors | Grafana alert on the Loki query `sum(count_over_time({job=~"rs-server\|rs-web", level="ERROR"}[5m]))` | Over 0 |
+| Crashes | `journalctl` + systemd restart counter (`systemctl show rs-world@10 -p NRestarts`) | Restart count rises |
+| Host CPU, RAM, disk | Alloy host metrics on the Grafana dashboard, for us-east and db | Disk over 80%, a world core pinned at 100% |
+| Backups | The backup timer writes a success marker; check its age | No fresh backup for 26 hours |
+
+Cap log size so logs can't fill the disk, and check a world's health by hand (the first three lines on db and on us-east; the rest where marked):
+
+```bash
+sudo mkdir -p /etc/systemd/journald.conf.d
+printf '[Journal]\nSystemMaxUse=2G\n' | sudo tee /etc/systemd/journald.conf.d/size.conf
+sudo systemctl restart systemd-journald
+
+# health checks
+systemctl show rs-world@10 -p NRestarts                     # crash count
+ls -l /var/backups/.last-success                            # db: last good backup
+sudo -u postgres psql rs_majula -c "SELECT node_id, players, updated_at FROM world_status ORDER BY node_id;"   # db
+```
+
+### Security notes
+
+- The RSA key in `.keys/private.pem` is committed to the repo, so it isn't secret. Browser logins are still protected because they travel inside HTTPS/WSS. Generate a new key, and rebuild the clients with its public half, before ever exposing the raw-TCP desktop client.
+- Release builds turn off auto-register and its free staff level. Register your account on the website, then make it an admin on db:
+
+  ```bash
+  sudo -u postgres psql rs_majula -c "UPDATE players SET staff_mod_level = 3 WHERE lower(display_name) = lower('YourName');"
+  ```
+- Never pass secrets as flags. The env files are mode 600 and root-owned.
+
+## Costs
+
+Expect about $235 a month plus roughly $10-15 a year for the domain. Server and backup prices are from [DigitalOcean's pricing page](https://www.digitalocean.com/pricing/droplets) as of today; the domain and Spaces figures are approximate, from memory.
+
+| Item | Cost |
+| --- | --- |
+| `.org` domain at Porkbun (WHOIS privacy included) | \~$10-15 / year |
+| Cloudflare DNS, proxy, origin certificate | Free |
+| db (Basic, 2 vCPU, 4 GB) | $24 / month |
+| us-east (4 vCPU, 4 GB, Atlanta) | Your plan's price (see the Droplet page) |
+| Weekly Droplet backups | 20% of each Droplet's price |
+| DigitalOcean Spaces for database dumps | \~$5 / month |
+| Tailscale (personal plan) | Free |
+| Grafana Cloud (free tier: metrics, logs, alerts) | Free |
+
