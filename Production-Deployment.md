@@ -1,5 +1,3 @@
-# rs-majula Production Deployment Plan
-
 ## Overview
 
 Production is 1 domain, 2 Linux servers and 4 worlds: db runs Postgres and the website, and us-east runs worlds 1-4: worlds 1-2 members, worlds 3-4 free-to-play. The two code fixes this needed (`--members false` and real client IPs behind a proxy) are done.
