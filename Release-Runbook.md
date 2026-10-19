@@ -25,7 +25,7 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src \
 
 rm -rf pkg && mkdir -p pkg/content pkg/public pkg/web
 cp target/linux/release/rs-server target/linux/release/rs-web pkg/
-cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 pkg/public/ && cp -r deploy/grafana pkg/
+cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 pkg/public/ && cp -r deploy/grafana pkg/ && cp deploy/rotate-rsa.py pkg/
 cp -r rs-web/templates rs-web/public rs-web/worlds.json pkg/web/
 tar -czf rs-majula-$V.tar.gz -C pkg .
 tar -czf rs-ether-src.tar.gz --exclude=_build --exclude=deps rs-ether
@@ -64,6 +64,7 @@ sudo mkdir -p $R/rs-ether
 sudo tar -xzf ~/rs-majula-$V.tar.gz -C $R
 sudo chmod +x $R/rs-server $R/rs-web     # Windows-made tarballs lose the executable flag
 sudo tar -xzf ~/rs-ether-$V.tar.gz -C $R/rs-ether --strip-components=1
+sudo sh -c "cd $R && python3 rotate-rsa.py"     # new login key; patches public/289/client.js to match
 sudo chown -R rs:rs $R
 ```
 
@@ -129,7 +130,7 @@ journalctl -u 'rs-world@*' --since -15min -o cat | grep -E '"level":"(ERROR|WARN
 ```
 
 - [ ] Grafana's rs-majula dashboard shows 4 worlds up, tick times back to normal, and nothing new under Warnings and errors.
-- [ ] You can log in to one members and one free world and walk around.
+- [ ] You can log in to one members and one free world and walk around. This also proves the release's new login key: if every login fails, check that step 3's rotate line ran.
 
 ## Rollback
 
