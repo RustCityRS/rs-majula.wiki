@@ -48,7 +48,7 @@ tar -czf ~/rs-ether-$V.tar.gz -C _build/prod/rel rs_ether
 Then on your PC, relay it to us-east, where the worlds run it:
 
 ```bash
-scp deploy@db:~/rs-ether-$V.tar.gz .
+scp -3 deploy@db:~/rs-ether-$V.tar.gz .
 scp rs-ether-$V.tar.gz deploy@us-east:~
 ```
 
