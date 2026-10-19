@@ -70,7 +70,10 @@ sudo ln -sfn $R /opt/rs-majula/current
 
 ## 3. Restart everything and check
 
-On **db**: `sudo systemctl restart rs-web`
+On **db**:
+```bash
+sudo systemctl restart rs-web
+```
 
 On **us-east**, restart all four worlds together and wait until each one ticks again:
 
