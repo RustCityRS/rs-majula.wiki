@@ -221,7 +221,7 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src \
 # package: binaries + game assets + website files
 rm -rf pkg && mkdir -p pkg/content pkg/public pkg/web
 cp target/linux/release/rs-server target/linux/release/rs-web pkg/
-cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 pkg/public/ && cp -r deploy/grafana pkg/
+cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 pkg/public/ && cp -r deploy/grafana pkg/ && cp deploy/rotate-rsa.py pkg/
 cp -r rs-web/templates rs-web/public rs-web/worlds.json pkg/web/
 tar -czf rs-majula-$V.tar.gz -C pkg .
 
@@ -269,6 +269,7 @@ sudo mkdir -p $R/rs-ether
 sudo tar -xzf ~/rs-majula-$V.tar.gz -C $R
 sudo chmod +x $R/rs-server $R/rs-web     # Windows-made tarballs lose the executable flag
 sudo tar -xzf ~/rs-ether-$V.tar.gz -C $R/rs-ether --strip-components=1
+sudo sh -c "cd $R && python3 rotate-rsa.py"     # new login key; patches public/289/client.js to match
 sudo chown -R rs:rs $R && sudo ln -sfn $R /opt/rs-majula/current
 ```
 
@@ -633,7 +634,7 @@ sudo -u postgres psql rs_majula -c "SELECT node_id, players, updated_at FROM wor
 
 ### Security notes
 
-- The RSA key in `.keys/private.pem` is committed to the repo, so it isn't secret. Browser logins are still protected because they travel inside HTTPS/WSS. Generate a new key, and rebuild the clients with its public half, before ever exposing the raw-TCP desktop client.
+- The repo's `.keys/private.pem` is public, so us-east's install runs `rotate-rsa.py` on every release: it writes a fresh 1024-bit key and patches that release's `public/289/client.js` to match. The key never leaves the server, so never copy it off or commit it. The desktop Java client keeps the repo key and can't log in.
 - Release builds turn off auto-register and its free staff level. Register your account on the website, then make it an admin on db:
 
   ```bash
@@ -655,4 +656,3 @@ Expect about $235 a month plus roughly $10-15 a year for the domain. Server and 
 | DigitalOcean Spaces for database dumps | \~$5 / month |
 | Tailscale (personal plan) | Free |
 | Grafana Cloud (free tier: metrics, logs, alerts) | Free |
-
