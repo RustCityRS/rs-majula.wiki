@@ -28,7 +28,7 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src \
 
 rm -rf pkg && mkdir -p pkg/content pkg/public pkg/web
 cp target/linux/release/rs-server target/linux/release/rs-web pkg/
-cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 pkg/public/ && cp -r deploy/grafana pkg/
+cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 pkg/public/ && cp -r deploy/grafana pkg/ && cp deploy/rotate-rsa.py pkg/
 cp -r rs-web/templates rs-web/public rs-web/worlds.json pkg/web/
 tar -czf rs-majula-$V.tar.gz -C pkg .
 for h in db us-east; do scp rs-majula-$V.tar.gz deploy@$h:~; done
@@ -48,6 +48,7 @@ sudo rm -rf $R.new && sudo mkdir -p $R.new
 sudo tar -xzf ~/rs-majula-$V.tar.gz -C $R.new
 sudo chmod +x $R.new/rs-server $R.new/rs-web
 sudo cp -a $R/rs-ether $R.new/
+sudo sh -c "cd $R.new && python3 rotate-rsa.py"     # new login key; patches public/289/client.js to match
 sudo chown -R rs:rs $R.new
 sudo rm -rf $R.prev && sudo mv $R $R.prev && sudo mv $R.new $R
 sudo ln -sfn $R /opt/rs-majula/current
