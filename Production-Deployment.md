@@ -96,6 +96,47 @@ Create it under **Networking → Firewalls**, apply it to the tag `rs` so both D
 
 Locking 443 to Cloudflare's ranges means nobody can find and attack your real server IPs directly. Keep a DigitalOcean web console session handy the first time you close SSH to the internet: if Tailscale isn't up yet, the console is your way back in.
 
+### Second firewall on each server (ufw)
+
+The same rules again on the box itself, so a mistake in the cloud firewall doesn't open anything. Run it on db and on us-east, over Tailscale (`ssh deploy@db`): it allows the Tailscale interface first, so your session survives `enable`.
+
+```bash
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw allow in on tailscale0
+sudo ufw allow 41641/udp
+for ip in $(curl -fsS https://www.cloudflare.com/ips-v4) $(curl -fsS https://www.cloudflare.com/ips-v6); do
+  sudo ufw allow proto tcp from $ip to any port 443 comment cloudflare
+done
+sudo ufw --force enable
+sudo ufw status | head -5
+```
+
+### Tailscale access rules
+
+By default every device on your tailnet reaches every port on both servers, so one compromised laptop could reach Postgres. In the Tailscale admin console, under **Machines**, give db the tag `tag:db` and us-east `tag:world` (⋯ → **Edit ACL tags**). Then replace **Access controls** with:
+
+```json
+{
+  "tagOwners": {
+    "tag:db":    ["autogroup:admin"],
+    "tag:world": ["autogroup:admin"]
+  },
+  "acls": [
+    // you: everything on both servers (SSH, Postgres, metrics)
+    {"action": "accept", "src": ["autogroup:admin"], "dst": ["tag:db:*", "tag:world:*"]},
+    // the worlds: Postgres on db, nothing else
+    {"action": "accept", "src": ["tag:world"], "dst": ["tag:db:5432"]}
+  ],
+  // Tailscale SSH needs its own rule: without it, every SSH session is refused
+  "ssh": [
+    {"action": "accept", "src": ["autogroup:admin"], "dst": ["tag:db", "tag:world"], "users": ["deploy"]}
+  ]
+}
+```
+
+Test `ssh deploy@db` and `ssh deploy@us-east` from your PC, and that a world logs in, before closing the console. Tagged machines no longer expire their keys, which is what you want for servers.
+
 ## Step 3: Set up the database
 
 Run one Postgres 17 on db, reachable only over Tailscale. All 4 worlds and the website share it. Self-hosting is the right call here: `rs-db` builds `sqlx` without a TLS feature, so it can't talk to a managed database over the public internet safely; a private Tailscale link does the encryption instead.
@@ -255,7 +296,7 @@ tar -czf ~/rs-ether-$V.tar.gz -C _build/prod/rel rs_ether
 Back on your PC, pass it on to us-east:
 
 ```bash
-scp deploy@db:~/rs-ether-$V.tar.gz .
+scp -3 deploy@db:~/rs-ether-$V.tar.gz .
 scp rs-ether-$V.tar.gz deploy@us-east:~
 ```
 
@@ -328,7 +369,7 @@ User=rs
 WorkingDirectory=/opt/rs-majula/current
 EnvironmentFile=/etc/rs-majula/common.env
 EnvironmentFile=/etc/rs-majula/world-%i.env
-ExecStart=/opt/rs-majula/current/rs-server --no-tui --host 127.0.0.1 --node-id %i --members ${MEMBERS} --jaggrab-port ${JAGGRAB_PORT} --real-ip-header x-real-ip --log-format json --no-log-file
+ExecStart=/opt/rs-majula/current/rs-server --no-tui --host 127.0.0.1 --node-id %i --members ${MEMBERS} --jaggrab-port ${JAGGRAB_PORT} --real-ip-header x-real-ip --site-origin "https://rustcity.org https://www.rustcity.org" --log-format json --no-log-file
 KillSignal=SIGINT
 TimeoutStopSec=90
 Restart=always
@@ -428,7 +469,12 @@ sudo mkdir -p /etc/ssl/cloudflare
 sudo nano /etc/ssl/cloudflare/origin.pem   # paste the certificate, then Ctrl+O, Enter, Ctrl+X
 sudo nano /etc/ssl/cloudflare/origin.key   # paste the private key, same keys to save
 sudo chmod 600 /etc/ssl/cloudflare/origin.key
+
+# Cloudflare's client certificate, so nginx only answers requests that came through Cloudflare
+sudo curl -fsSo /etc/ssl/cloudflare/origin-pull-ca.pem https://developers.cloudflare.com/ssl/static/authenticated_origin_pull_ca.pem
 ```
+
+Then in Cloudflare turn on **SSL/TLS → Origin Server → Authenticated Origin Pulls**. Cloudflare then presents that certificate on every request, and nginx refuses any request without it (6c). Turn it on before nginx's `ssl_verify_client on` goes live, or every request is refused.
 
 ### 6b. Website on db
 
@@ -447,6 +493,22 @@ EOF
 sudo cp /etc/rs-majula/worlds.json /opt/rs-majula/current/web/worlds.json
 ```
 
+The website gets its own database login, `rs_web`. It can read news, hiscores and world status and register players, but it can't read password hashes, saves, chat or moderation logs. On db, after the schema exists (Step 4's migrate):
+
+```bash
+openssl rand -hex 32   # RS_WEB_DB_PASS: save it with the other secrets
+sudo -u postgres psql rs_majula <<'SQL'
+CREATE ROLE rs_web LOGIN PASSWORD '<RS_WEB_DB_PASS>';
+GRANT CONNECT ON DATABASE rs_majula TO rs_web;
+GRANT USAGE ON SCHEMA public TO rs_web;
+GRANT SELECT ON news_categories, news_posts, world_status, ranked_hiscores, _sqlx_migrations TO rs_web;
+GRANT SELECT (name_hash, created_at, registration_ip) ON players TO rs_web;
+GRANT INSERT (name_hash, display_name, password_hash, staff_mod_level, registration_ip) ON players TO rs_web;
+SQL
+```
+
+Migrations still run as `rs_majula` through `rs-server migrate`, so `rs-web migrate` won't work with this login. If a later migration adds a table the website reads, grant it the same way. On a running setup, update `web.env` below and `sudo systemctl restart rs-web`.
+
 On db, after the tables exist (the migrate step in Step 4). `RS_PEPPER` must match the worlds, or passwords made on the site won't work in game:
 
 ```bash
@@ -454,8 +516,8 @@ sudo mkdir -p /etc/rs-majula
 sudo tee /etc/rs-majula/web.env >/dev/null <<'EOF'
 RS_DB_HOST=localhost
 RS_DB_NAME=rs_majula
-RS_DB_USER=rs_majula
-RS_DB_PASS=<RS_DB_PASS>
+RS_DB_USER=rs_web
+RS_DB_PASS=<RS_WEB_DB_PASS>
 RS_PEPPER=<RS_PEPPER>
 EOF
 sudo chmod 600 /etc/rs-majula/web.env
@@ -486,6 +548,19 @@ Trusting `cf-connecting-ip` is safe only because the firewall lets nothing but C
 
 ### 6c. nginx
 
+On **both** servers, first refuse every hostname nginx doesn't serve. Another Cloudflare account pointed at your IP sends its own hostname, so it gets no TLS handshake at all:
+
+```bash
+sudo tee /etc/nginx/sites-available/default-reject.conf >/dev/null <<'EOF'
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    ssl_reject_handshake on;
+}
+EOF
+sudo ln -sf /etc/nginx/sites-available/default-reject.conf /etc/nginx/sites-enabled/
+```
+
 On db:
 
 ```bash
@@ -496,6 +571,9 @@ server {
     server_name rustcity.org www.rustcity.org;
     ssl_certificate     /etc/ssl/cloudflare/origin.pem;
     ssl_certificate_key /etc/ssl/cloudflare/origin.key;
+    # only requests that came through Cloudflare (Authenticated Origin Pulls, 6a)
+    ssl_client_certificate /etc/ssl/cloudflare/origin-pull-ca.pem;
+    ssl_verify_client on;
 
     location / {
         proxy_pass http://127.0.0.1:8000;
@@ -520,6 +598,8 @@ server {
     server_name w$w.rustcity.org;
     ssl_certificate     /etc/ssl/cloudflare/origin.pem;
     ssl_certificate_key /etc/ssl/cloudflare/origin.key;
+    ssl_client_certificate /etc/ssl/cloudflare/origin-pull-ca.pem;
+    ssl_verify_client on;
 
     location / {
         proxy_pass http://127.0.0.1:$((8079 + w));
@@ -559,6 +639,17 @@ curl -sI https://w1.rustcity.org | head -1       # HTTP/2 302 (redirect to the c
 ```
 
 Then open `https://rustcity.org`: the world select should list 4 worlds, online once each has sent a heartbeat.
+
+### 6e. Cloudflare hardening
+
+Three Cloudflare settings cover what nginx can't: HTTPS only, HSTS, and a rate limit on the website's database pages. On a setup that's already running, do 6a's Authenticated Origin Pulls toggle and certificate download first, then 6c's nginx blocks, so no request is refused along the way.
+
+1. **SSL/TLS → Edge Certificates:** turn on **Always Use HTTPS**, set **Minimum TLS Version** to 1.2, and enable **HTTP Strict Transport Security (HSTS)** with Max Age 6 months, "Apply HSTS policy to subdomains" on, "No-Sniff header" on and Preload off. Browsers remember HSTS for the whole Max Age, so turn it on only once every hostname works over HTTPS.
+2. **Security → WAF → Rate limiting rules → Create rule:** name it `website`, choose **Edit expression** and paste the expression below. Count by IP, allow **30 requests per 10 seconds**, action **Block** for 10 seconds. It covers only the pages that query Postgres, since normal pages load dozens of images, and leaves the `w1`-`w4` worlds alone because the game downloads its cache in a burst.
+
+```
+(http.host in {"rustcity.org" "www.rustcity.org"} and (starts_with(http.request.uri.path, "/hiscore") or starts_with(http.request.uri.path, "/index_lite") or starts_with(http.request.uri.path, "/news") or starts_with(http.request.uri.path, "/create")))
+```
 
 ## Product deployment plan
 
@@ -640,6 +731,8 @@ sudo -u postgres psql rs_majula -c "SELECT node_id, players, updated_at FROM wor
   ```bash
   sudo -u postgres psql rs_majula -c "UPDATE players SET staff_mod_level = 3 WHERE lower(display_name) = lower('YourName');"
   ```
+- The website sends `nosniff`, a referrer policy and `frame-ancestors 'self'`, so no other site can frame its pages. Each world's client page can only be framed by the website (`--site-origin`), and its WebSockets only accept pages that world served, so a copy of the client on another site can't connect.
+- Once a month, compare [Cloudflare's IP ranges](https://www.cloudflare.com/ips/) with the cloud firewall's 443 rule. If Cloudflare added a range, add it there and re-run the ufw loop on both servers, which skips the rules it already has.
 - Never pass secrets as flags. The env files are mode 600 and root-owned.
 
 ## Costs
