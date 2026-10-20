@@ -11,6 +11,8 @@ Every release needs these four things true first:
 - [ ] Any new migration in `rs-db/migrations` is backward compatible: worlds still on the old release run against the new schema until they restart.
 - [ ] Anything outside the package (systemd units, `/etc/rs-majula/*.env`, nginx) that the release needs is noted, and gets applied before step 4.
 
+**First release with the staff console only:** before step 4, add `RS_ADMIN_SECRET=<RS_ADMIN_SECRET>` (`openssl rand -hex 32`, saved with the other secrets) to `/etc/rs-majula/common.env` on us-east. Then set up the console as in the Production Deployment Plan, Step 4, "Staff console, on us-east". Without the secret, the new worlds refuse to start.
+
 `db` and `us-east` below are the Tailscale names, reached as `ssh deploy@db` and `ssh deploy@us-east`.
 
 ## 1. Build on your PC
@@ -21,10 +23,10 @@ In Git Bash at the repo root, build Linux binaries in Docker, package them with 
 V=v0.1.14
 MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src \
   -e REV=289 -e RUSTFLAGS="-C target-cpu=x86-64-v3" -e CARGO_TARGET_DIR=/src/target/linux \
-  rust:1 cargo build --release -p rs-server -p rs-web
+  rust:1 cargo build --release -p rs-server -p rs-web -p rs-admin
 
 rm -rf pkg && mkdir -p pkg/content pkg/public pkg/web
-cp target/linux/release/rs-server target/linux/release/rs-web pkg/
+cp target/linux/release/rs-server target/linux/release/rs-web target/linux/release/rs-admin pkg/
 cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 pkg/public/ && cp -r deploy/grafana pkg/ && cp deploy/rotate-rsa.py pkg/
 cp -r rs-web/templates rs-web/public rs-web/worlds.json pkg/web/
 tar -czf rs-majula-$V.tar.gz -C pkg .
@@ -62,7 +64,7 @@ On **us-east**:
 V=v0.1.14; R=/opt/rs-majula/releases/$V
 sudo mkdir -p $R/rs-ether
 sudo tar -xzf ~/rs-majula-$V.tar.gz -C $R
-sudo chmod +x $R/rs-server $R/rs-web     # Windows-made tarballs lose the executable flag
+sudo chmod +x $R/rs-server $R/rs-web $R/rs-admin     # Windows-made tarballs lose the executable flag
 sudo tar -xzf ~/rs-ether-$V.tar.gz -C $R/rs-ether --strip-components=1
 sudo sh -c "cd $R && python3 rotate-rsa.py"     # new login key; patches public/289/client.js to match
 sudo chown -R rs:rs $R
@@ -97,11 +99,12 @@ sudo ln -sfn /opt/rs-majula/releases/$V /opt/rs-majula/current
 sudo systemctl restart rs-web
 ```
 
-On us-east, running worlds stay on the old release until they restart; the Grafana config is reloaded in case it changed:
+On us-east, running worlds stay on the old release until they restart. The Grafana config is reloaded in case it changed, and the staff console restarts onto the new release, which signs staff out:
 
 ```bash
 sudo ln -sfn /opt/rs-majula/releases/$V /opt/rs-majula/current
 sudo cp /opt/rs-majula/current/grafana/config.alloy /etc/alloy/config.alloy && sudo systemctl reload alloy
+sudo systemctl restart rs-admin
 ```
 
 **Restart the worlds**, on us-east, in the order 10, 12, 11, 13 (members, free, members, free). Each restart saves and logs out that world's players; the loop waits for the world to tick again before moving on, and stops if one doesn't come back within 5 minutes:
@@ -114,7 +117,7 @@ for n in 10 12 11 13; do
 done
 ```
 
-To give players a countdown instead, log in as staff on each world and type `::slowreboot 300`: a 5-minute warning, then systemd restarts it.
+To give players a countdown instead, use the staff console: on **Worlds**, tick worlds 1 and 3, then **Reboot** with 5 min. When they're back, do worlds 2 and 4. Each world counts down, saves everyone, and systemd restarts it. Typing `::slowreboot 300` in game on each world does the same thing.
 
 ## 5. Check it worked
 
@@ -131,6 +134,7 @@ journalctl -u 'rs-world@*' --since -15min -o cat | grep -E '"level":"(ERROR|WARN
 
 - [ ] Grafana's rs-majula dashboard shows 4 worlds up, tick times back to normal, and nothing new under Warnings and errors.
 - [ ] You can log in to one members and one free world and walk around. This also proves the release's new login key: if every login fails, check that step 3's rotate line ran.
+- [ ] The staff console at `http://us-east.<tailnet>.ts.net:8150` shows all 4 worlds online.
 
 ## Rollback
 
@@ -141,7 +145,7 @@ On **us-east** (restarts every world at once, quickest when something is broken)
 ```bash
 ls /opt/rs-majula/releases                         # pick the previous one
 sudo ln -sfn /opt/rs-majula/releases/<previous> /opt/rs-majula/current
-sudo systemctl restart 'rs-world@*'
+sudo systemctl restart 'rs-world@*' rs-admin
 ```
 
 On **db**:
