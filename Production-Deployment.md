@@ -149,10 +149,11 @@ sudo apt install -y postgresql-common
 sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
 sudo apt install -y postgresql-17
 
-# the three shared secrets: save all three in a password manager
+# the four shared secrets: save all four in a password manager
 openssl rand -hex 32   # RS_DB_PASS
 openssl rand -hex 32   # RS_PEPPER  (website and every world must match)
 openssl rand -hex 32   # RS_COOKIE  (every world must match)
+openssl rand -hex 32   # RS_ADMIN_SECRET  (staff console and every world must match)
 
 # database + login (paste RS_DB_PASS in place of <RS_DB_PASS>)
 sudo -u postgres psql -c "CREATE ROLE rs_majula LOGIN PASSWORD '<RS_DB_PASS>';"
@@ -232,12 +233,12 @@ Droplet backups (ticked when creating db) are the last resort. Point-in-time rec
 
 Each world is one `rs-server` process run by systemd with `--no-tui`, logging to the journal; all four on us-east. World `N` is node `N + 9`, and every port is derived from the node id.
 
-| World | Node | Type | HTTP (local) | Metrics (local) | Game TCP | JAGGRAB |
-| --- | --- | --- | --- | --- | --- | --- |
-| 1 | 10 | Members | 8080 | 8180 | 43594 | 43710 |
-| 2 | 11 | Members | 8081 | 8181 | 43595 | 43711 |
-| 3 | 12 | Free-to-play | 8082 | 8182 | 43596 | 43712 |
-| 4 | 13 | Free-to-play | 8083 | 8183 | 43597 | 43713 |
+| World | Node | Type | HTTP (local) | Metrics (local) | Admin API (local) | Game TCP | JAGGRAB |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 10 | Members | 8080 | 8180 | 8280 | 43594 | 43710 |
+| 2 | 11 | Members | 8081 | 8181 | 8281 | 43595 | 43711 |
+| 3 | 12 | Free-to-play | 8082 | 8182 | 8282 | 43596 | 43712 |
+| 4 | 13 | Free-to-play | 8083 | 8183 | 8283 | 43597 | 43713 |
 
 JAGGRAB is pinned to `43700 + node` on purpose. Its default is game port + 1, which is the next world's game port, so two worlds on one box would fight over it.
 
@@ -247,6 +248,7 @@ JAGGRAB is pinned to `43700 + node` on purpose. Its default is game port + 1, wh
 - **Fixed:** the world server applied its per-IP limits (2 game, 16 HTTP connections in release) to the raw socket address, so behind nginx every player looked like `127.0.0.1` and a world would admit 2 players total. New option `--real-ip-header x-real-ip` reads the client IP that nginx forwards and uses it for the HTTP limit, the game-connection limit and login rate limiting. Tested locally: 6 WebSockets with one forwarded IP hit the limit, 6 with distinct IPs were all admitted.
 - **Added:** `--log-format json`, `--no-log-file` and a Prometheus `/metrics` endpoint on `127.0.0.1:8170 + node` (tick time, players, connections, memory), plus `deploy/grafana` (Alloy config, dashboard, alert queries). Tested end to end with Alloy, Prometheus and Loki, including the journal pickup of `rs-world@<node>` units under systemd. Uncommitted on `feat/website`; the world unit's flags need it, or `rs-server` refuses to start.
 - **Added:** the website serves Prometheus metrics on `127.0.0.1:8160` (requests by route and status, response times, registrations), takes `--log-format json`, and finishes open requests on SIGTERM. `deploy/grafana/web.alloy` ships it from db, and the dashboard has a Website row. Tested locally against a running `rs-web`; uncommitted on `feat/website`.
+- Added: the staff console (`rs-admin`) and a private admin API on every world (`127.0.0.1`, port `8270 + node`). Requests are HMAC-signed with `RS_ADMIN_SECRET`, and release worlds refuse to start without it, so `common.env` needs it before this release goes out. Uncommitted.
 - Both changes are uncommitted on `feat/website`, with README updates and unit tests.
 
 ### Build on your PC
@@ -257,11 +259,11 @@ In Git Bash, from the repo root. The repo's `rs-web/worlds.json` stays your loca
 V=v0.1.13    # any name for this release
 MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src \
   -e REV=289 -e RUSTFLAGS="-C target-cpu=x86-64-v3" -e CARGO_TARGET_DIR=/src/target/linux \
-  rust:1 cargo build --release -p rs-server -p rs-web
+  rust:1 cargo build --release -p rs-server -p rs-web -p rs-admin
 
 # package: binaries + game assets + website files
 rm -rf pkg && mkdir -p pkg/content pkg/public pkg/web
-cp target/linux/release/rs-server target/linux/release/rs-web pkg/
+cp target/linux/release/rs-server target/linux/release/rs-web target/linux/release/rs-admin pkg/
 cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 pkg/public/ && cp -r deploy/grafana pkg/ && cp deploy/rotate-rsa.py pkg/
 cp -r rs-web/templates rs-web/public rs-web/worlds.json pkg/web/
 tar -czf rs-majula-$V.tar.gz -C pkg .
@@ -308,7 +310,7 @@ On **us-east**:
 V=v0.1.13; R=/opt/rs-majula/releases/$V
 sudo mkdir -p $R/rs-ether
 sudo tar -xzf ~/rs-majula-$V.tar.gz -C $R
-sudo chmod +x $R/rs-server $R/rs-web     # Windows-made tarballs lose the executable flag
+sudo chmod +x $R/rs-server $R/rs-web $R/rs-admin     # Windows-made tarballs lose the executable flag
 sudo tar -xzf ~/rs-ether-$V.tar.gz -C $R/rs-ether --strip-components=1
 sudo sh -c "cd $R && python3 rotate-rsa.py"     # new login key; patches public/289/client.js to match
 sudo chown -R rs:rs $R && sudo ln -sfn $R /opt/rs-majula/current
@@ -327,7 +329,7 @@ sudo chown -R rs:rs $R && sudo ln -sfn $R /opt/rs-majula/current
 
 ### Configure and start the worlds, on us-east
 
-Shared settings. Paste your three secrets from Step 3 in place of the `<...>` values; the Tailscale addresses fill themselves in:
+Shared settings. Paste your four secrets from Step 3 in place of the `<...>` values; the Tailscale addresses fill themselves in:
 
 ```bash
 sudo mkdir -p /etc/rs-majula
@@ -339,6 +341,7 @@ RS_DB_USER=rs_majula
 RS_DB_PASS=<RS_DB_PASS>
 RS_PEPPER=<RS_PEPPER>
 RS_COOKIE=<RS_COOKIE>
+RS_ADMIN_SECRET=<RS_ADMIN_SECRET>
 RS_NODE_HOST=$U
 RS_CLUSTER_HOSTS=world10@$U,world11@$U,world12@$U,world13@$U
 RS_ETHER_RELEASE=/opt/rs-majula/current/rs-ether
@@ -400,6 +403,73 @@ sudo systemctl enable --now rs-world@10 rs-world@11 rs-world@12 rs-world@13
 systemctl status 'rs-world@*' --no-pager
 sudo journalctl -u rs-world@10 -f      # Ctrl+C stops watching, not the world
 ```
+
+### Staff console, on us-east
+
+The staff console (`rs-admin`) reboots, broadcasts, kicks, mutes and bans across all 4 worlds from one page, phones included. It runs next to the worlds and calls their admin APIs on `127.0.0.1` (the table above). It is served only on the tailnet, at `http://us-east.<tailnet>.ts.net:8150`, and never through nginx or Cloudflare.
+
+In the Tailscale admin console, **DNS**: turn on MagicDNS and, for HTTPS later (below), **HTTPS Certificates** (once). Then on us-east, pasting `RS_ADMIN_SECRET` from Step 3:
+
+```bash
+sudo tee /etc/rs-majula/admin-worlds.json >/dev/null <<'EOF'
+[
+  { "id": 1, "node": 10, "region": "US East", "url": "http://127.0.0.1:8280" },
+  { "id": 2, "node": 11, "region": "US East", "url": "http://127.0.0.1:8281" },
+  { "id": 3, "node": 12, "region": "US East", "url": "http://127.0.0.1:8282" },
+  { "id": 4, "node": 13, "region": "US East", "url": "http://127.0.0.1:8283" }
+]
+EOF
+H=$(tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
+sudo tee /etc/rs-majula/admin.env >/dev/null <<EOF
+RS_ADMIN_SECRET=<RS_ADMIN_SECRET>
+RS_ADMIN_ORIGIN=http://$H:8150
+RS_ADMIN_DATA=/var/lib/rs-admin
+EOF
+sudo chmod 600 /etc/rs-majula/admin.env
+
+sudo tee /etc/systemd/system/rs-admin.service >/dev/null <<'EOF'
+[Unit]
+Description=rs-majula staff console
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+User=rs
+WorkingDirectory=/opt/rs-majula/current
+EnvironmentFile=/etc/rs-majula/admin.env
+StateDirectory=rs-admin
+StateDirectoryMode=0700
+ExecStart=/opt/rs-majula/current/rs-admin --worlds /etc/rs-majula/admin-worlds.json --https false --log-format json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload && sudo systemctl enable --now rs-admin
+sudo tailscale serve --bg --http=8150 http://127.0.0.1:8150
+
+# your account (asks for a password, 12+ characters); use your in-game name
+sudo -u rs env RS_ADMIN_DATA=/var/lib/rs-admin /opt/rs-majula/current/rs-admin user add <YourName> --role developer
+echo "http://$H:8150"
+```
+
+Open that address on a device signed in to the tailnet, sign in, and scan the QR code with an authenticator app. Every sign-in after that asks for its six-digit code.
+
+- Roles follow the game's staff levels: `moderator` (1) kicks, mutes and bans, while `admin` (2) and `developer` (3) can also reboot and broadcast. Add staff the same way. Each one needs a tailnet invite plus an access rule to `tag:world:443`, since only admins reach us-east today.
+- Manage accounts with `rs-admin user list | passwd | role <name> <role> | reset-2fa | disable | enable | remove` (same `sudo -u rs env ...` prefix). No restart is needed.
+- A reboot from the console counts down in game, saves everyone, and exits the world. `Restart=always` then brings it back within 5 seconds.
+- `/var/lib/rs-admin` holds the accounts and the audit log (`audit.jsonl`), and the Droplet backups cover it. `journalctl -u rs-admin -f` shows it live. Sessions are kept in memory, so restarting the console signs everyone out.
+
+`RS_ADMIN_DATA` in the account commands points them at the console's account folder. Without it, the account is written somewhere the console never reads. To shorten them:
+
+```bash
+echo "alias rsa='sudo -u rs env RS_ADMIN_DATA=/var/lib/rs-admin /opt/rs-majula/current/rs-admin'" >> ~/.bashrc && source ~/.bashrc
+rsa user add <Name> --role moderator
+rsa user list
+```
+
+Plain HTTP is safe on the tailnet, because Tailscale's WireGuard tunnel encrypts it. HTTPS (`sudo tailscale serve --bg 8150`, `--https true`, and an `https://$H` origin) needs Tailscale to get a Let's Encrypt certificate. On 2026-10-20 that failed for us-east: the order came back invalid, and then the rate limit kicked in (5 failures an hour, and every page load retries). Try it again only with no console tab open.
 
 ### Grafana Cloud on us-east and db
 
@@ -676,8 +746,9 @@ Phase 1 is all code work on your machine; nothing needs buying until its gate pa
    sudo cp /opt/rs-majula/current/grafana/config.alloy /etc/alloy/config.alloy && sudo systemctl reload alloy     # us-east only
    sudo cp /opt/rs-majula/current/grafana/web.alloy /etc/alloy/config.alloy && sudo systemctl reload alloy        # db only
    sudo systemctl restart rs-web     # db only
+   sudo systemctl restart rs-admin   # us-east only (signs staff out of the console)
    ```
-5. Restart the worlds onto it, one at a time so a members and a free world stay up. Either log in as staff and type `::slowreboot 300` (players get a 5-minute countdown, then systemd restarts the world), or from the shell (no countdown, everyone saved and logged out):
+5. Restart the worlds onto it, one at a time so a members and a free world stay up. Either use the staff console (Worlds, tick the world, Reboot, 5 min; the Stagger option spaces several worlds apart), or log in as staff and type `::slowreboot 300` (players get a 5-minute countdown, then systemd restarts the world), or from the shell (no countdown, everyone saved and logged out):
 
    ```bash
    sudo systemctl restart rs-world@10
@@ -694,7 +765,7 @@ Phase 1 is all code work on your machine; nothing needs buying until its gate pa
 ```bash
 ls /opt/rs-majula/releases                                   # pick the previous one
 sudo ln -sfn /opt/rs-majula/releases/<previous> /opt/rs-majula/current
-sudo systemctl restart 'rs-world@*'                         # us-east
+sudo systemctl restart 'rs-world@*' rs-admin                # us-east
 sudo systemctl restart rs-web                               # db
 ```
 
@@ -726,13 +797,14 @@ sudo -u postgres psql rs_majula -c "SELECT node_id, players, updated_at FROM wor
 ### Security notes
 
 - The repo's `.keys/private.pem` is public, so us-east's install runs `rotate-rsa.py` on every release: it writes a fresh 1024-bit key and patches that release's `public/289/client.js` to match. The key never leaves the server, so never copy it off or commit it. The desktop Java client keeps the repo key and can't log in.
-- Release builds turn off auto-register and its free staff level. Register your account on the website, then make it an admin on db:
+- Release builds turn off auto-register and its free staff level. Register your account on the website, then give it staff level 3 (developer; 1 is moderator, 2 is admin) on db:
 
   ```bash
   sudo -u postgres psql rs_majula -c "UPDATE players SET staff_mod_level = 3 WHERE lower(display_name) = lower('YourName');"
   ```
 - The website sends `nosniff`, a referrer policy and `frame-ancestors 'self'`, so no other site can frame its pages. Each world's client page can only be framed by the website (`--site-origin`), and its WebSockets only accept pages that world served, so a copy of the client on another site can't connect.
 - Once a month, compare [Cloudflare's IP ranges](https://www.cloudflare.com/ips/) with the cloud firewall's 443 rule. If Cloudflare added a range, add it there and re-run the ufw loop on both servers, which skips the rules it already has.
+- The staff console and the worlds' admin APIs are never on the internet: the console is reachable only over the tailnet, and the admin APIs only on `127.0.0.1`. Console accounts are separate from game accounts, need an authenticator app, and lock for 15 minutes after 5 wrong passwords.
 - Never pass secrets as flags. The env files are mode 600 and root-owned.
 
 ## Costs
