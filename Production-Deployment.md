@@ -377,6 +377,8 @@ KillSignal=SIGINT
 TimeoutStopSec=90
 Restart=always
 RestartSec=5
+RestartPreventExitStatus=3
+SuccessExitStatus=3
 LimitNOFILE=65535
 
 [Install]
@@ -413,10 +415,10 @@ In the Tailscale admin console, **DNS**: turn on MagicDNS and, for HTTPS later (
 ```bash
 sudo tee /etc/rs-majula/admin-worlds.json >/dev/null <<'EOF'
 [
-  { "id": 1, "node": 10, "region": "US East", "url": "http://127.0.0.1:8280", "client": "https://w1.rustcity.org" },
-  { "id": 2, "node": 11, "region": "US East", "url": "http://127.0.0.1:8281", "client": "https://w2.rustcity.org" },
-  { "id": 3, "node": 12, "region": "US East", "url": "http://127.0.0.1:8282", "client": "https://w3.rustcity.org" },
-  { "id": 4, "node": 13, "region": "US East", "url": "http://127.0.0.1:8283", "client": "https://w4.rustcity.org" }
+  { "id": 1, "node": 10, "region": "US East", "url": "http://127.0.0.1:8280", "client": "https://w1.rustcity.org", "unit": "rs-world@10" },
+  { "id": 2, "node": 11, "region": "US East", "url": "http://127.0.0.1:8281", "client": "https://w2.rustcity.org", "unit": "rs-world@11" },
+  { "id": 3, "node": 12, "region": "US East", "url": "http://127.0.0.1:8282", "client": "https://w3.rustcity.org", "unit": "rs-world@12" },
+  { "id": 4, "node": 13, "region": "US East", "url": "http://127.0.0.1:8283", "client": "https://w4.rustcity.org", "unit": "rs-world@13" }
 ]
 EOF
 H=$(tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
@@ -508,6 +510,50 @@ sudo systemctl restart rs-admin
 Uploads live only on db's disk in `/var/lib/rs-web/media`, not in the nightly database dump, so the weekly droplet backup is what covers them.
 
 Without the secret, `rs-web` keeps running with its admin API off and logs a warning. Without `RS_ADMIN_WEB_URL`, the console's News page says it can't reach the website.
+
+### Shutting down and starting worlds
+
+Maintainers can shut a world down from the console's **Worlds** page and turn it back on with **Start**. A shutdown counts down in game, saves everyone, then exits with code 3, which systemd is told not to restart. **Start** runs `systemctl start` for the world's unit, which a polkit rule allows the `rs` user for world units only. A fresh setup gets the exit code from the service file above and each world's `unit` from `admin-worlds.json`. On a server set up before them, run this once on **us-east**:
+
+```bash
+# systemd leaves a world off when it exits with code 3
+sudo mkdir -p /etc/systemd/system/rs-world@.service.d
+sudo tee /etc/systemd/system/rs-world@.service.d/stay-down.conf >/dev/null <<'EOF'
+[Service]
+RestartPreventExitStatus=3
+SuccessExitStatus=3
+EOF
+sudo systemctl daemon-reload
+
+# let the console's user (rs) start world units, and nothing else
+sudo tee /etc/polkit-1/rules.d/50-rs-admin-worlds.rules >/dev/null <<'EOF'
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "rs" &&
+        /^rs-world@[0-9]+\.service$/.test(action.lookup("unit")) && action.lookup("verb") == "start") {
+        return polkit.Result.YES;
+    }
+});
+EOF
+sudo -u rs systemctl start --no-ask-password rs-world@10   # prints nothing: world 10 is already running
+
+# give every world in the console's worlds file its unit (rs-world@<node>)
+sudo python3 - <<'EOF'
+import json
+p = '/etc/rs-majula/admin-worlds.json'
+worlds = json.load(open(p))
+for w in worlds:
+    w['unit'] = f"rs-world@{w['node']}"
+json.dump(worlds, open(p, 'w'), indent=2)
+EOF
+grep -c '"unit"' /etc/rs-majula/admin-worlds.json   # expect 4, one per world
+
+# the console reads the file only when it starts
+sudo systemctl restart rs-admin
+```
+
+The `grep` count must equal the number of worlds before the restart: a world without a `unit` shows "can't be started from the console" when you press **Start**. If the test line prints "Access denied", polkit is too old for `.rules` files (`pkaction --version` below 0.106).
+
+A shut-down world comes back when the server itself reboots, since every enabled world starts at boot. To keep one off through a reboot, also run `sudo systemctl disable rs-world@N`, and `enable` it again once it's back. Worlds still on a build from before shutdowns ignore them and just reboot.
 
 ### Grafana Cloud on us-east and db
 
