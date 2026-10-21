@@ -2,7 +2,7 @@
 
 Production is 1 domain, 2 Linux servers and 4 worlds: db runs Postgres and the website, and us-east runs worlds 1-4: worlds 1-2 members, worlds 3-4 free-to-play. The two code fixes this needed (`--members false` and real client IPs behind a proxy) are done.
 
-&#91;embedded content: production topology · 3 servers, 8 worlds\]
+\&#91;embedded content: production topology · 3 servers, 8 worlds\\\]
 
 Players only ever touch Cloudflare on port 443; nginx on db and us-east hands traffic to the local process, and everything server-to-server (database, ether mesh) stays on the private Tailscale network.
 
@@ -125,8 +125,8 @@ By default every device on your tailnet reaches every port on both servers, so o
   "acls": [
     // you: everything on both servers (SSH, Postgres, metrics)
     {"action": "accept", "src": ["autogroup:admin"], "dst": ["tag:db:*", "tag:world:*"]},
-    // the worlds: Postgres on db, nothing else
-    {"action": "accept", "src": ["tag:world"], "dst": ["tag:db:5432"]}
+    // us-east: Postgres on db, and the website's admin API (the console posts news)
+    {"action": "accept", "src": ["tag:world"], "dst": ["tag:db:5432", "tag:db:8190"]}
   ],
   // Tailscale SSH needs its own rule: without it, every SSH session is refused
   "ssh": [
@@ -191,7 +191,7 @@ sudo tee /usr/local/bin/pg-backup.sh >/dev/null <<'EOF'
 #!/bin/sh
 set -e
 f=/var/backups/rs_majula-$(date +%F).dump
-runuser -u postgres -- pg_dump -Fc rs_majula > "$f"
+runuser -u postgres -- pg_dump -Fc --exclude-table-data=replay_chunks rs_majula > "$f"
 rclone copy "$f" spaces:rustcity-backups/daily/
 rclone delete --min-age 30d spaces:rustcity-backups/daily/
 find /var/backups -name 'rs_majula-*.dump' -mtime +14 -delete
@@ -264,7 +264,7 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src \
 # package: binaries + game assets + website files
 rm -rf pkg && mkdir -p pkg/content pkg/public pkg/web
 cp target/linux/release/rs-server target/linux/release/rs-web target/linux/release/rs-admin pkg/
-cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 pkg/public/ && cp -r deploy/grafana pkg/ && cp deploy/rotate-rsa.py pkg/
+cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 pkg/public/ && cp -r deploy/grafana pkg/ && cp deploy/patch.py pkg/
 cp -r rs-web/templates rs-web/public rs-web/worlds.json pkg/web/
 tar -czf rs-majula-$V.tar.gz -C pkg .
 
@@ -312,7 +312,7 @@ sudo mkdir -p $R/rs-ether
 sudo tar -xzf ~/rs-majula-$V.tar.gz -C $R
 sudo chmod +x $R/rs-server $R/rs-web $R/rs-admin     # Windows-made tarballs lose the executable flag
 sudo tar -xzf ~/rs-ether-$V.tar.gz -C $R/rs-ether --strip-components=1
-sudo sh -c "cd $R && python3 rotate-rsa.py"     # new login key; patches public/289/client.js to match
+sudo sh -c "cd $R && python3 patch.py"     # new login key + a login id per browser; patches public/289/client.js
 sudo chown -R rs:rs $R && sudo ln -sfn $R /opt/rs-majula/current
 ```
 
@@ -413,10 +413,10 @@ In the Tailscale admin console, **DNS**: turn on MagicDNS and, for HTTPS later (
 ```bash
 sudo tee /etc/rs-majula/admin-worlds.json >/dev/null <<'EOF'
 [
-  { "id": 1, "node": 10, "region": "US East", "url": "http://127.0.0.1:8280" },
-  { "id": 2, "node": 11, "region": "US East", "url": "http://127.0.0.1:8281" },
-  { "id": 3, "node": 12, "region": "US East", "url": "http://127.0.0.1:8282" },
-  { "id": 4, "node": 13, "region": "US East", "url": "http://127.0.0.1:8283" }
+  { "id": 1, "node": 10, "region": "US East", "url": "http://127.0.0.1:8280", "client": "https://w1.rustcity.org" },
+  { "id": 2, "node": 11, "region": "US East", "url": "http://127.0.0.1:8281", "client": "https://w2.rustcity.org" },
+  { "id": 3, "node": 12, "region": "US East", "url": "http://127.0.0.1:8282", "client": "https://w3.rustcity.org" },
+  { "id": 4, "node": 13, "region": "US East", "url": "http://127.0.0.1:8283", "client": "https://w4.rustcity.org" }
 ]
 EOF
 H=$(tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
@@ -449,27 +449,65 @@ EOF
 sudo systemctl daemon-reload && sudo systemctl enable --now rs-admin
 sudo tailscale serve --bg --http=8150 http://127.0.0.1:8150
 
-# your account (asks for a password, 12+ characters); use your in-game name
-sudo -u rs env RS_ADMIN_DATA=/var/lib/rs-admin /opt/rs-majula/current/rs-admin user add <YourName> --role developer
+# your account (asks for a password, 12+ characters). Must be your in-game name, and that
+# player must already have staff level 1+; a world has to be up to check it.
+sudo systemd-run --pty --quiet --collect -p User=rs -p EnvironmentFile=/etc/rs-majula/admin.env \
+  /opt/rs-majula/current/rs-admin --worlds /etc/rs-majula/admin-worlds.json user add <YourName> --role maintainer
 echo "http://$H:8150"
 ```
 
 Open that address on a device signed in to the tailnet, sign in, and scan the QR code with an authenticator app. Every sign-in after that asks for its six-digit code.
 
-- Roles follow the game's staff levels: `moderator` (1) kicks, mutes and bans, while `admin` (2) and `developer` (3) can also reboot and broadcast. Add staff the same way. Each one needs a tailnet invite plus an access rule to `tag:world:443`, since only admins reach us-east today.
+- Roles follow the game's staff levels. `trial` and `moderator` (1) kick, mute and ban, look players up and free stuck sessions, but change nobody's account. `admin` (2) can also reboot, broadcast, send stuck players home, reset passwords, restore items, roll saves back and change the hiscores. `maintainer` (3) can do everything, including managing staff accounts, changing players' stats and items, posting news and reloading scripts. Add staff the same way. Each one needs a tailnet invite plus an access rule to `tag:world:443`, since only admins reach us-east today.
 - Manage accounts with `rs-admin user list | passwd | role <name> <role> | reset-2fa | disable | enable | remove` (same `sudo -u rs env ...` prefix). No restart is needed.
 - A reboot from the console counts down in game, saves everyone, and exits the world. `Restart=always` then brings it back within 5 seconds.
-- `/var/lib/rs-admin` holds the accounts and the audit log (`audit.jsonl`), and the Droplet backups cover it. `journalctl -u rs-admin -f` shows it live. Sessions are kept in memory, so restarting the console signs everyone out.
+- `/var/lib/rs-admin` holds the accounts, cases and their clips, the economy's circulation counts and the audit log (`audit.jsonl`), and the Droplet backups cover it. `journalctl -u rs-admin -f` shows it live. Sessions are kept in memory, so restarting the console signs everyone out.
 
-`RS_ADMIN_DATA` in the account commands points them at the console's account folder. Without it, the account is written somewhere the console never reads. To shorten them:
+The account commands run as `rs` with the console's own `admin.env` (its `RS_ADMIN_DATA` folder and `RS_ADMIN_SECRET`) and worlds file, because `user add` asks a world whether the name is game staff. Without them, the account is written somewhere the console never reads, or can't be checked. To shorten them:
 
 ```bash
-echo "alias rsa='sudo -u rs env RS_ADMIN_DATA=/var/lib/rs-admin /opt/rs-majula/current/rs-admin'" >> ~/.bashrc && source ~/.bashrc
+echo "alias rsa='sudo systemd-run --pty --quiet --collect -p User=rs -p EnvironmentFile=/etc/rs-majula/admin.env /opt/rs-majula/current/rs-admin --worlds /etc/rs-majula/admin-worlds.json'" >> ~/.bashrc && source ~/.bashrc
 rsa user add <Name> --role moderator
 rsa user list
 ```
 
 Plain HTTP is safe on the tailnet, because Tailscale's WireGuard tunnel encrypts it. HTTPS (`sudo tailscale serve --bg 8150`, `--https true`, and an `https://$H` origin) needs Tailscale to get a Let's Encrypt certificate. On 2026-10-20 that failed for us-east: the order came back invalid, and then the rate limit kicked in (5 failures an hour, and every page load retries). Try it again only with no console tab open.
+
+**Replays.** Each world records every session for 7 days (`RS_REPLAY_DAYS` in the world env to change it, `0` to stop), a few KB per minute of play, into `replays` / `replay_chunks` on db; the nightly dump above leaves `replay_chunks` out. The console plays them on each world's public `/replay` page, which is why the worlds file lists a `client` address per world.
+
+### Maintainer tools and news
+
+Maintainers get two more things in the console: **Stats and items** on each player's page (set stats, give or take items in the backpack or bank, move them), and a **News** page that posts to the website: written in Markdown, with images, GIFs and videos (up to 50 MB each) uploaded alongside. The worlds handle the first with nothing to set up: a logged-in player is changed live, a logged-out one through their save under a brief session claim, so they can't log in mid-change. News goes through `rs-web`'s own admin API, signed with the same `RS_ADMIN_SECRET`, which needs setting up once.
+
+On **db**, let the website's login write news (skip the `GRANT`s if you set up `rs_web` after this section was added), then give `rs-web` the secret and its admin port. It listens on all interfaces, but ufw only lets tailnet traffic in, and the Tailscale rule above only lets us-east reach port 8190:
+
+```bash
+sudo -u postgres psql rs_majula <<'SQL'
+GRANT INSERT, UPDATE, DELETE ON news_posts TO rs_web;
+GRANT USAGE ON SEQUENCE news_posts_id_seq TO rs_web;
+SQL
+echo 'RS_ADMIN_SECRET=<RS_ADMIN_SECRET>' | sudo tee -a /etc/rs-majula/web.env >/dev/null
+sudo sed -i 's#--log-format json$#--log-format json --admin-host 0.0.0.0 --admin-port 8190#' /etc/systemd/system/rs-web.service
+# news images and videos: kept in /var/lib/rs-web/media, outside the release folder a deploy replaces
+sudo sed -i 's#--admin-port 8190$#--admin-port 8190 --media-dir /var/lib/rs-web/media#' /etc/systemd/system/rs-web.service
+grep -q '^StateDirectory=rs-web' /etc/systemd/system/rs-web.service || sudo sed -i 's#^EnvironmentFile=/etc/rs-majula/web.env$#&\nStateDirectory=rs-web#' /etc/systemd/system/rs-web.service
+sudo systemctl daemon-reload && sudo systemctl restart rs-web
+journalctl -u rs-web -n 20 --no-pager | grep -i 'admin api'   # expect "Admin API available at: http://0.0.0.0:8190"
+echo "RS_ADMIN_WEB_URL=http://$(tailscale ip -4):8190"        # copy this line for us-east
+```
+
+In the Tailscale **Access controls**, make sure the `tag:world` rule includes `tag:db:8190` (the policy above already has it).
+
+On **us-east**, paste the line the last command printed:
+
+```bash
+echo 'RS_ADMIN_WEB_URL=http://<db tailnet IP>:8190' | sudo tee -a /etc/rs-majula/admin.env >/dev/null
+sudo systemctl restart rs-admin
+```
+
+Uploads live only on db's disk in `/var/lib/rs-web/media`, not in the nightly database dump, so the weekly droplet backup is what covers them.
+
+Without the secret, `rs-web` keeps running with its admin API off and logs a warning. Without `RS_ADMIN_WEB_URL`, the console's News page says it can't reach the website.
 
 ### Grafana Cloud on us-east and db
 
@@ -526,7 +564,7 @@ Check it end to end before opening the doors: register two accounts on the websi
 
 ## Step 6: Website, DNS records and TLS
 
-nginx on db and us-east terminates HTTPS with one Cloudflare Origin Certificate and forwards to the local process: `rs-web` on db, and each world's HTTP port on us-east. The browser loads a world's page from `https://wN.rustcity.org`, and the web client then opens `wss://` back to that same host, so each world needs its own HTTPS name.
+nginx on db and us-east terminates HTTPS with one Cloudflare Origin Certificate and forwards to the local process: `rs-web` on db, and each world's HTTP port on us-east. The browser loads a world's page from `[https://wN.rustcity.org](https://wN.rustcity.org)`, and the web client then opens `wss://` back to that same host, so each world needs its own HTTPS name.
 
 ### 6a. Certificate (once)
 
@@ -563,7 +601,7 @@ EOF
 sudo cp /etc/rs-majula/worlds.json /opt/rs-majula/current/web/worlds.json
 ```
 
-The website gets its own database login, `rs_web`. It can read news, hiscores and world status and register players, but it can't read password hashes, saves, chat or moderation logs. On db, after the schema exists (Step 4's migrate):
+The website gets its own database login, `rs_web`. It reads news, hiscores and world status, registers players, files appeals and redeems password reset codes. For the last two it reads password hashes, sanctions and the moderation log entry behind a sanction, but it can't read saves, chat or anything else. On db, after the schema exists (Step 4's migrate):
 
 ```bash
 openssl rand -hex 32   # RS_WEB_DB_PASS: save it with the other secrets
@@ -574,10 +612,31 @@ GRANT USAGE ON SCHEMA public TO rs_web;
 GRANT SELECT ON news_categories, news_posts, world_status, ranked_hiscores, _sqlx_migrations TO rs_web;
 GRANT SELECT (name_hash, created_at, registration_ip) ON players TO rs_web;
 GRANT INSERT (name_hash, display_name, password_hash, staff_mod_level, registration_ip) ON players TO rs_web;
+-- news posted from the staff console
+GRANT INSERT, UPDATE, DELETE ON news_posts TO rs_web;
+GRANT USAGE ON SEQUENCE news_posts_id_seq TO rs_web;
+-- appeals (/appeal) and password reset codes (/recover)
+GRANT SELECT (id, display_name, password_hash, muted_until, banned_until, reset_code_hash, reset_code_until) ON players TO rs_web;
+GRANT UPDATE (password_hash, reset_code_hash, reset_code_until) ON players TO rs_web;
+GRANT SELECT, INSERT, UPDATE ON appeals TO rs_web;
+GRANT SELECT (id, moderator_id, target_id, action, hours, reason, created_at) ON moderation_logs TO rs_web;
+GRANT SELECT, INSERT ON login_failures TO rs_web;
 SQL
 ```
 
 Migrations still run as `rs_majula` through `rs-server migrate`, so `rs-web migrate` won't work with this login. If a later migration adds a table the website reads, grant it the same way. On a running setup, update `web.env` below and `sudo systemctl restart rs-web`.
+
+**On a website set up before appeals and password recovery**, add their grants once, on db. Until then `/appeal` and `/recover` fail with a database error. Grants are kept across restarts and releases:
+
+```bash
+sudo -u postgres psql rs_majula <<'SQL'
+GRANT SELECT (id, display_name, password_hash, muted_until, banned_until, reset_code_hash, reset_code_until) ON players TO rs_web;
+GRANT UPDATE (password_hash, reset_code_hash, reset_code_until) ON players TO rs_web;
+GRANT SELECT, INSERT, UPDATE ON appeals TO rs_web;
+GRANT SELECT (id, moderator_id, target_id, action, hours, reason, created_at) ON moderation_logs TO rs_web;
+GRANT SELECT, INSERT ON login_failures TO rs_web;
+SQL
+```
 
 On db, after the tables exist (the migrate step in Step 4). `RS_PEPPER` must match the worlds, or passwords made on the site won't work in game:
 
@@ -708,7 +767,7 @@ curl -sI https://rustcity.org | head -1          # HTTP/2 200
 curl -sI https://w1.rustcity.org | head -1       # HTTP/2 302 (redirect to the client page)
 ```
 
-Then open `https://rustcity.org`: the world select should list 4 worlds, online once each has sent a heartbeat.
+Then open `[https://rustcity.org](https://rustcity.org)`: the world select should list 4 worlds, online once each has sent a heartbeat.
 
 ### 6e. Cloudflare hardening
 
@@ -725,7 +784,7 @@ Three Cloudflare settings cover what nginx can't: HTTPS only, HSTS, and a rate l
 
 Launch in four gated phases: fix the code blockers, stand up the infrastructure, run a closed beta on all 4 worlds, then open registration. No dates are set yet; each phase ends only when its gate passes.
 
-&#91;embedded content: launch phases · 4 phases, 3 gates\]
+\&#91;embedded content: launch phases · 4 phases, 3 gates\\\]
 
 Phase 1 is all code work on your machine; nothing needs buying until its gate passes.
 
@@ -735,30 +794,33 @@ Phase 1 is all code work on your machine; nothing needs buying until its gate pa
 2. Run Step 4's **Build on your PC**, **Build the ether release** and **Install the release** blocks with the new `V`, but leave out the final `ln -sfn` so nothing switches yet.
 3. If the release adds migrations, apply them first, on us-east. Old worlds keep running on the new schema, so every migration must be backward compatible:
 
-   ```bash
+```bash
    sudo systemd-run --pipe --wait -p User=rs -p WorkingDirectory=/opt/rs-majula/releases/$V \
      -p EnvironmentFile=/etc/rs-majula/common.env /opt/rs-majula/releases/$V/rs-server migrate
-   ```
-4. Switch db and us-east to the new release (the first line on both):
+```
 
-   ```bash
+1. Switch db and us-east to the new release (the first line on both):
+
+```bash
    sudo ln -sfn /opt/rs-majula/releases/$V /opt/rs-majula/current
    sudo cp /opt/rs-majula/current/grafana/config.alloy /etc/alloy/config.alloy && sudo systemctl reload alloy     # us-east only
    sudo cp /opt/rs-majula/current/grafana/web.alloy /etc/alloy/config.alloy && sudo systemctl reload alloy        # db only
    sudo systemctl restart rs-web     # db only
    sudo systemctl restart rs-admin   # us-east only (signs staff out of the console)
-   ```
-5. Restart the worlds onto it, one at a time so a members and a free world stay up. Either use the staff console (Worlds, tick the world, Reboot, 5 min; the Stagger option spaces several worlds apart), or log in as staff and type `::slowreboot 300` (players get a 5-minute countdown, then systemd restarts the world), or from the shell (no countdown, everyone saved and logged out):
+```
 
-   ```bash
+1. Restart the worlds onto it, one at a time so a members and a free world stay up. Either use the staff console (Worlds, tick the world, Reboot, 5 min; the Stagger option spaces several worlds apart), or log in as staff and type `::slowreboot 300` (players get a 5-minute countdown, then systemd restarts the world), or from the shell (no countdown, everyone saved and logged out):
+
+```bash
    sudo systemctl restart rs-world@10
-   ```
-6. Watch until all 4 show online on the world select:
+```
 
-   ```bash
+1. Watch until all 4 show online on the world select:
+
+```bash
    systemctl status 'rs-world@*' --no-pager
    journalctl -u 'rs-world@*' -f
-   ```
+```
 
 **Rollback:** point `current` back at the previous release and restart. Migrations are additive, so the schema needs no rollback. Restore the database (Step 3) only for data corruption.
 
@@ -773,7 +835,7 @@ sudo systemctl restart rs-web                               # db
 
 | What | How | Alert when |
 | --- | --- | --- |
-| Website and each world page | External uptime checker on `https://rustcity.org` and `w1` to `w4` | Down for 2 minutes |
+| Website and each world page | External uptime checker on `[https://rustcity.org](https://rustcity.org)` and `w1` to `w4` | Down for 2 minutes |
 | World and website liveness | Grafana alert on `up{job=~"rs-server\|rs-web"}` | Below 1 for 2 minutes |
 | Tick lag | Grafana alert on `increase(rs_tick_overruns_total[5m])` (ticks over 600ms) | Over 5 |
 | Errors | Grafana alert on the Loki query `sum(count_over_time({job=~"rs-server\|rs-web", level="ERROR"}[5m]))` | Over 0 |
@@ -796,12 +858,13 @@ sudo -u postgres psql rs_majula -c "SELECT node_id, players, updated_at FROM wor
 
 ### Security notes
 
-- The repo's `.keys/private.pem` is public, so us-east's install runs `rotate-rsa.py` on every release: it writes a fresh 1024-bit key and patches that release's `public/289/client.js` to match. The key never leaves the server, so never copy it off or commit it. The desktop Java client keeps the repo key and can't log in.
-- Release builds turn off auto-register and its free staff level. Register your account on the website, then give it staff level 3 (developer; 1 is moderator, 2 is admin) on db:
+- The repo's `.keys/private.pem` is public, so us-east's install runs `patch.py` on every release: it writes a fresh 1024-bit key and patches that release's `public/289/client.js` to match. The key never leaves the server, so never copy it off or commit it. The desktop Java client keeps the repo key and can't log in. It also gives each browser its own login id, which the staff console uses to link accounts played from the same browser.
+- Release builds turn off auto-register and its free staff level. Register your account on the website, then give it staff level 3 (maintainer; 1 is moderator, 2 is admin) on db:
 
-  ```bash
+```bash
   sudo -u postgres psql rs_majula -c "UPDATE players SET staff_mod_level = 3 WHERE lower(display_name) = lower('YourName');"
-  ```
+```
+
 - The website sends `nosniff`, a referrer policy and `frame-ancestors 'self'`, so no other site can frame its pages. Each world's client page can only be framed by the website (`--site-origin`), and its WebSockets only accept pages that world served, so a copy of the client on another site can't connect.
 - Once a month, compare [Cloudflare's IP ranges](https://www.cloudflare.com/ips/) with the cloud firewall's 443 rule. If Cloudflare added a range, add it there and re-run the ufw loop on both servers, which skips the rules it already has.
 - The staff console and the worlds' admin APIs are never on the internet: the console is reachable only over the tailnet, and the admin APIs only on `127.0.0.1`. Console accounts are separate from game accounts, need an authenticator app, and lock for 15 minutes after 5 wrong passwords.
@@ -813,11 +876,11 @@ Expect about $235 a month plus roughly $10-15 a year for the domain. Server and 
 
 | Item | Cost |
 | --- | --- |
-| `.org` domain at Porkbun (WHOIS privacy included) | \~$10-15 / year |
+| `.org` domain at Porkbun (WHOIS privacy included) | \\\~$10-15 / year |
 | Cloudflare DNS, proxy, origin certificate | Free |
 | db (Basic, 2 vCPU, 4 GB) | $24 / month |
 | us-east (4 vCPU, 4 GB, Atlanta) | Your plan's price (see the Droplet page) |
 | Weekly Droplet backups | 20% of each Droplet's price |
-| DigitalOcean Spaces for database dumps | \~$5 / month |
+| DigitalOcean Spaces for database dumps | \\\~$5 / month |
 | Tailscale (personal plan) | Free |
 | Grafana Cloud (free tier: metrics, logs, alerts) | Free |
