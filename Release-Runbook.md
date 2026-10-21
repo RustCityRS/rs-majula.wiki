@@ -11,18 +11,6 @@ Every release needs these four things true first:
 - [ ] Any new migration in `rs-db/migrations` is backward compatible: worlds still on the old release run against the new schema until they restart.
 - [ ] Anything outside the package (systemd units, `/etc/rs-majula/*.env`, nginx) that the release needs is noted, and gets applied before step 4.
 
-**First release with the staff console only:** before step 4, add `RS_ADMIN_SECRET=<RS_ADMIN_SECRET>` (`openssl rand -hex 32`, saved with the other secrets) to `/etc/rs-majula/common.env` on us-east. Then set up the console as in the Production Deployment Plan, Step 4, "Staff console, on us-east". Without the secret, the new worlds refuse to start.
-
-**First release with maintainer tools and news only:** after the release is installed on both servers, do the Production Deployment Plan, Step 4, "Maintainer tools and news" once. It gives `rs-web` the console secret, its admin port and a folder for news images and videos, grants the website's database login the news writes, and points the console at it. Player stats and items need nothing extra: they work once the worlds run the new release.
-
-**First release with appeals, password recovery and the economy tools only:**
-
-- Step 4's migrations run up to `0018_hiscores_pmods`. Worlds still on the old release keep running on them.
-- Right after the switch on db, add the website's appeal and recovery grants once: Production Deployment Plan, Step 6b, "On a website set up before appeals and password recovery". Until then `/appeal` and `/recover` fail with a database error.
-- Nothing else to set up. Each world logs trades, stakes, drops and pickups once it runs the new release, and the console counts the tracked items every 15 minutes into `/var/lib/rs-admin`.
-- The console's top role is now `maintainer` (was `developer`). Existing accounts carry over, and `--role developer` still works.
-- Tell staff: Send home is admin-only now, and moderators change nobody's account. Player moderators (staff level 1) are ranked on the hiscores again; admins and maintainers (2 and up) aren't.
-
 `db` and `us-east` below are the Tailscale names, reached as `ssh deploy@db` and `ssh deploy@us-east`.
 
 ## 1. Build on your PC
@@ -37,7 +25,7 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src \
 
 rm -rf pkg && mkdir -p pkg/content pkg/public pkg/web
 cp target/linux/release/rs-server target/linux/release/rs-web target/linux/release/rs-admin pkg/
-cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 pkg/public/ && cp -r deploy/grafana pkg/ && cp deploy/patch.py pkg/
+cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 public/mapview.js pkg/public/ && cp -r deploy/grafana pkg/ && cp deploy/patch.py pkg/
 cp -r rs-web/templates rs-web/public rs-web/worlds.json pkg/web/
 tar -czf rs-majula-$V.tar.gz -C pkg .
 tar -czf rs-ether-src.tar.gz --exclude=_build --exclude=deps rs-ether
