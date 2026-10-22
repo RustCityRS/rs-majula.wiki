@@ -30,32 +30,84 @@ Cloudflare's free proxy only carries HTTP, HTTPS and WebSocket on standard ports
 
 ## Step 2: Rent two Linux servers
 
-Rent two Ubuntu 24.04 Droplets from [DigitalOcean](https://www.digitalocean.com/pricing/droplets): db for the database and website, us-east for the four worlds. Both in US East.
+Rent two servers from DigitalOcean (2a) or netcup (2b): db for the database and website, us-east for the four worlds.
+
+**Both servers must run Ubuntu 24.04 LTS** (the 24.04.5 image on netcup). Every command in this plan assumes it. Ubuntu 22.04's nginx is too old for 6c's `ssl_reject_handshake`, and 26.04 is untested. Check each box before going on. It must print `Ubuntu 24.04`:
+
+```bash
+grep PRETTY_NAME /etc/os-release
+```
+
+### 2a. DigitalOcean
+
+Two Ubuntu 24.04 Droplets, both in US East:
 
 | Server | Region | Plan | Runs |
 | --- | --- | --- | --- |
-| db | New York (`nyc1`) | Basic, 2 vCPU, 4 GB ($24) | Postgres 17, rs-web, nginx, ether release builds |
-| us-east | Atlanta (`atl1`) | 4 vCPU, 4 GB | Worlds 1-4 (nodes 10-13), nginx |
+| db | New York (`nyc1`) | Basic, 2 vCPU, 4 GB ($24) | Postgres 17, rs-web, nginx |
+| us-east | Atlanta (`atl1`) | 4 vCPU, 4 GB | Worlds 1-4 (nodes 10-13), staff console, ether release builds, nginx |
 
 Each world runs a single-threaded game loop on a fixed tick, so four worlds on four vCPUs gives each loop a core. Dedicated vCPUs (CPU-Optimized) avoid tick stalls from noisy neighbours; consider moving us-east to one if worlds lag. The database needs little, well under 1 GB of RAM. db is too small for the optimized Rust release build, so Step 4 builds on your PC. Skip DigitalOcean's Managed Database add-on: it requires TLS, which `rs-db` doesn't support.
 
-### Set up db and us-east
-
 Create each Droplet in the DigitalOcean dashboard (**Create → Droplets**): **Ubuntu 24.04 (LTS) x64**, the region and plan above, your SSH key, hostname `db` / `us-east`, **IPv4 + IPv6** on, **Monitoring** and **Backups** (weekly) ticked, tag `rs`.
+
+### Firewall (DigitalOcean Cloud Firewall, applied to the `rs` tag)
+
+Do this after 2c, once ssh deploy@db works over Tailscale, because it blocks public SSH. Create it under **Networking → Firewalls**, apply it to the tag `rs` so both Droplets get it, and add only these inbound rules. Outbound can stay open.
+
+| Port | From | Why |
+| --- | --- | --- |
+| 443/tcp | [Cloudflare IP ranges](https://www.cloudflare.com/ips/) only | HTTPS + WebSocket through the proxy |
+| 41641/udp | Anywhere | Tailscale direct connections |
+| Everything else | Blocked | SSH, Postgres (5432), EPMD (4369), ether (9100-9110) and world ports (8080-8087) are reached only over Tailscale or localhost |
+
+Locking 443 to Cloudflare's ranges means nobody can find and attack your real server IPs directly. Keep a DigitalOcean web console session handy the first time you close SSH to the internet: if Tailscale isn't up yet, the console is your way back in.
+
+### 2b. netcup
+
+Two netcup root servers (RS), which have dedicated cores. us-east is an RS 1000 G12.5 (AMD EPYC 9645, 4 dedicated cores). Pick netcup's US site (Manassas, Virginia) for US players; a European site adds about 100 ms.
+
+| Server | Product | Runs |
+| --- | --- | --- |
+| db | netcup RS, Ubuntu 24.04.5 | Postgres 17, rs-web, nginx |
+| us-east | RS 1000 G12.5, 4 dedicated cores, Ubuntu 24.04.5 | Worlds 1-4 (nodes 10-13), staff console, ether release builds, nginx |
+
+netcup has no tag-based cloud firewall, no automatic server backups and no object storage. So ufw (2c) is the only firewall, and the nightly backups (Step 3, and the staff console's in Step 4) also carry the news uploads and the console data. Leave the firewall in the Server Control Panel (SCP, `servercontrolpanel.de`, Server → Firewall) at netcup's defaults. They only block outgoing mail ports, which nothing here uses.
+
+**Install the OS with your SSH key.** First check how each server boots, over `ssh root@<server-ip>` or the SCP's console (Server → Screen):
+
+```bash
+[ -d /sys/firmware/efi ] && echo UEFI || echo BIOS
+```
+
+Then in the SCP, under Media → Images, install **Ubuntu 24.04.5 UEFI amd64** or **Ubuntu 24.04.5 BIOS amd64** to match. An image for the other firmware may not boot. Use the plain image, not cloudimg, openclaw or 26.04.
+
+1. In Git Bash on your PC, print your public key with `cat ~/.ssh/id_ed25519.pub`. If there is none, make one with `ssh-keygen -t ed25519` (Enter at every question).
+2. Paste that whole line into the install dialog's SSH key field. Choose root if it asks which user to set up, save any root password it shows in your password manager, and leave SSH password authentication off.
+3. When the install finishes (watch it in Server → Screen), clear the old host key on your PC with `ssh-keygen -R <server-ip>`.
+
+If you lock yourself out later, the SCP's Server → Screen console still gets you in with the root password.
+
+### 2c. First login and hardening (both providers)
 
 Then do all of this on db, and again on us-east, from your PC:
 
 ```bash
-ssh root@<droplet-ip>
+ssh root@<server-ip>
 ```
 
 ```bash
+# name the box, set the clock to UTC (netcup images come on Berlin time), check the OS says Ubuntu 24.04
+hostnamectl set-hostname db        # us-east on the worlds server
+timedatectl set-timezone Etc/UTC
+grep PRETTY_NAME /etc/os-release
+
 # make your login user (press Enter through the name/room/phone questions)
 adduser --gecos "" deploy && usermod -aG sudo deploy
-rsync --archive --chown=deploy:deploy ~/.ssh /home/deploy
+cp -r ~/.ssh /home/deploy/ && chown -R deploy:deploy /home/deploy/.ssh
 ```
 
-In a **second** terminal, check `ssh deploy@<droplet-ip>` works before going on. Then, back as root:
+In a **second** terminal, check `ssh deploy@<server-ip>` works before going on. Then, back as root:
 
 ```bash
 # no root login, no passwords over SSH
@@ -64,14 +116,14 @@ sshd -t && systemctl restart ssh
 sshd -T | grep -E 'permitrootlogin|passwordauthentication'   # both should say "no"
 
 # updates + automatic security updates
-apt update && apt full-upgrade -y && apt install -y unattended-upgrades fail2ban
+apt update && apt full-upgrade -y && apt install -y unattended-upgrades fail2ban curl wget gpg python3 nano
 
 # the user that owns and runs the game files
 useradd --system --create-home --home-dir /opt/rs-majula rs
 
 # private network between your servers and your PC
 curl -fsSL https://tailscale.com/install.sh | sh
-tailscale up                # opens a login link: approve it in your browser
+tailscale up --ssh --hostname=db   # --hostname=us-east on the worlds server; opens a login link to approve
 tailscale ip -4             # this box's 100.x address
 ```
 
@@ -82,23 +134,11 @@ tailscale status          # must list db and us-east
 ssh deploy@db
 ```
 
-Once that works for both servers, delete DigitalOcean's default SSH (port 22) firewall rule. From then on you reach the servers only through Tailscale.
+Once that works for both servers, close public SSH. On DigitalOcean, delete the default SSH (port 22) firewall rule; on netcup, the ufw block below closes it. From then on you reach the servers only through Tailscale.
 
-### Firewall (DigitalOcean Cloud Firewall, applied to the `rs` tag)
+### Firewall on each server (ufw)
 
-Create it under **Networking → Firewalls**, apply it to the tag `rs` so both Droplets get it, and add only these inbound rules. Outbound can stay open.
-
-| Port | From | Why |
-| --- | --- | --- |
-| 443/tcp | [Cloudflare IP ranges](https://www.cloudflare.com/ips/) only | HTTPS + WebSocket through the proxy |
-| 41641/udp | Anywhere | Tailscale direct connections |
-| Everything else | Blocked | SSH, Postgres (5432), EPMD (4369), ether (9100-9110) and world ports (8080-8087) are reached only over Tailscale or localhost |
-
-Locking 443 to Cloudflare's ranges means nobody can find and attack your real server IPs directly. Keep a DigitalOcean web console session handy the first time you close SSH to the internet: if Tailscale isn't up yet, the console is your way back in.
-
-### Second firewall on each server (ufw)
-
-The same rules again on the box itself, so a mistake in the cloud firewall doesn't open anything. Run it on db and on us-east, over Tailscale (`ssh deploy@db`): it allows the Tailscale interface first, so your session survives `enable`.
+On netcup this is the only firewall. On DigitalOcean it repeats the cloud firewall's rules on the box itself, so a mistake there doesn't open anything. Run it on db and on us-east, over Tailscale (`ssh deploy@db`): it allows the Tailscale interface first, so your session survives `enable`.
 
 ```bash
 sudo ufw default deny incoming
@@ -110,6 +150,13 @@ for ip in $(curl -fsS https://www.cloudflare.com/ips-v4) $(curl -fsS https://www
 done
 sudo ufw --force enable
 sudo ufw status | head -5
+```
+
+Then from your PC, check public SSH is closed. Each line should time out:
+
+```bash
+ssh -o ConnectTimeout=5 deploy@<db-public-ip>
+ssh -o ConnectTimeout=5 deploy@<us-east-public-ip>
 ```
 
 ### Tailscale access rules
@@ -159,7 +206,7 @@ openssl rand -hex 32   # RS_ADMIN_SECRET  (staff console and every world must ma
 sudo -u postgres psql -c "CREATE ROLE rs_majula LOGIN PASSWORD '<RS_DB_PASS>';"
 sudo -u postgres psql -c "CREATE DATABASE rs_majula OWNER rs_majula;"
 
-# accept connections from the Tailscale network only (the cloud firewall blocks 5432 from the internet)
+# accept connections from the Tailscale network only (ufw blocks 5432 from the internet)
 sudo sed -i "s/^#\?listen_addresses.*/listen_addresses = '*'/" /etc/postgresql/17/main/postgresql.conf
 echo "host rs_majula rs_majula 100.64.0.0/10 scram-sha-256" | sudo tee -a /etc/postgresql/17/main/pg_hba.conf
 sudo systemctl restart postgresql
@@ -170,6 +217,8 @@ The schema is applied later from us-east, once the server is installed (end of S
 ### Backups
 
 Nightly dump to DigitalOcean Spaces, kept 14 days on the box and 30 days off it. First, in the DigitalOcean dashboard: **Spaces Object Storage → Create Bucket** in `nyc3`, private, with a unique name (below: `rustcity-backups`), then **API → Spaces Keys → Generate New Key**.
+
+netcup has no object storage, so use this same Spaces bucket there: rclone reaches it from any server. Any other S3-compatible store works too, with a different `rclone.conf`.
 
 On db:
 
@@ -194,6 +243,8 @@ f=/var/backups/rs_majula-$(date +%F).dump
 runuser -u postgres -- pg_dump -Fc --exclude-table-data=replay_chunks rs_majula > "$f"
 rclone copy "$f" spaces:rustcity-backups/daily/
 rclone delete --min-age 30d spaces:rustcity-backups/daily/
+# news uploads: no server backups cover them on netcup
+[ -d /var/lib/rs-web/media ] && rclone copy /var/lib/rs-web/media spaces:rustcity-backups/media/
 find /var/backups -name 'rs_majula-*.dump' -mtime +14 -delete
 touch /var/backups/.last-success
 EOF
@@ -227,7 +278,7 @@ sudo -u postgres psql restore_test -c 'SELECT count(*) FROM players;'
 sudo -u postgres dropdb restore_test
 ```
 
-Droplet backups (ticked when creating db) are the last resort. Point-in-time recovery with [pgBackRest](https://pgbackrest.org/) is a phase-2 addition.
+On DigitalOcean, the Droplet backups (ticked when creating db) are the last resort. netcup has none, which is why the script also copies the news uploads, and Step 4 backs up the staff console. Point-in-time recovery with [pgBackRest](https://pgbackrest.org/) is a phase-2 addition.
 
 ## Step 4: Run the worlds headless on Linux
 
@@ -268,18 +319,18 @@ cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 public/ma
 cp -r rs-web/templates rs-web/public rs-web/worlds.json pkg/web/
 tar -czf rs-majula-$V.tar.gz -C pkg .
 
-# ether source, built on db next
+# ether source, built on us-east next
 tar -czf rs-ether-src.tar.gz --exclude=_build --exclude=deps rs-ether
 
 for h in db us-east; do scp rs-majula-$V.tar.gz deploy@$h:~; done
-scp rs-ether-src.tar.gz deploy@db:~
+scp rs-ether-src.tar.gz deploy@us-east:~
 ```
 
 The portable `x86-64-v3` CPU target replaces `.cargo/config.toml`'s `target-cpu=native`, so one build runs on db and us-east.
 
-### Build the ether release, on db
+### Build the ether release, on us-east
 
-Erlang releases must be built on the OS they run on. `rs-ether` needs Elixir 1.15+, newer than Ubuntu's apt package, so it comes from [mise](https://mise.jdx.dev/).
+An Erlang release only runs on a system at least as new as the one it was built on, so build it on us-east, the box that runs it. One built elsewhere can fail with "GLIBC\_2.43 not found", and then the worlds log "Ether connect failed" and never open their web ports. `rs-ether` needs Elixir 1.15+, newer than Ubuntu's apt package, so it comes from [mise](https://mise.jdx.dev/).
 
 ```bash
 # once: Erlang + Elixir (compiling Erlang takes ~15 minutes)
@@ -287,20 +338,18 @@ sudo apt install -y build-essential autoconf libssl-dev libncurses-dev unzip
 curl https://mise.run | sh
 echo 'eval "$(~/.local/bin/mise activate bash)"' >> ~/.bashrc && source ~/.bashrc
 mise use -g erlang@27 elixir@1.17
+mix local.hex --force && mix local.rebar --force
 
 # every release
 V=v0.1.13
 rm -rf ~/rs-ether && tar -xzf ~/rs-ether-src.tar.gz -C ~
 cd ~/rs-ether && MIX_ENV=prod mix deps.get && MIX_ENV=prod mix release --overwrite
+ldd _build/prod/rel/rs_ether/erts-*/bin/beam.smp 2>&1 | grep -i 'not found'   # must print nothing
 tar -czf ~/rs-ether-$V.tar.gz -C _build/prod/rel rs_ether
+cd ~
 ```
 
-Back on your PC, pass it on to us-east:
-
-```bash
-scp -3 deploy@db:~/rs-ether-$V.tar.gz .
-scp rs-ether-$V.tar.gz deploy@us-east:~
-```
+The tarball stays on us-east, where the install below unpacks it.
 
 ### Install the release, on db and us-east
 
@@ -408,9 +457,9 @@ sudo journalctl -u rs-world@10 -f      # Ctrl+C stops watching, not the world
 
 ### Staff console, on us-east
 
-The staff console (`rs-admin`) reboots, broadcasts, kicks, mutes and bans across all 4 worlds from one page, phones included. It runs next to the worlds and calls their admin APIs on `127.0.0.1` (the table above). It is served only on the tailnet, at `http://us-east.<tailnet>.ts.net:8150`, and never through nginx or Cloudflare.
+The staff console (`rs-admin`) reboots, broadcasts, kicks, mutes and bans across all 4 worlds from one page, phones included. It runs next to the worlds and calls their admin APIs on `127.0.0.1` (the table above). It is served only on the tailnet, at `https://us-east.<tailnet>.ts.net:8150`, and never through nginx or Cloudflare.
 
-In the Tailscale admin console, **DNS**: turn on MagicDNS and, for HTTPS later (below), **HTTPS Certificates** (once). Then on us-east, pasting `RS_ADMIN_SECRET` from Step 3:
+In the Tailscale admin console, **DNS**: turn on MagicDNS and, for the console's HTTPS, **HTTPS Certificates** (once). Then on us-east, pasting `RS_ADMIN_SECRET` from Step 3:
 
 ```bash
 sudo tee /etc/rs-majula/admin-worlds.json >/dev/null <<'EOF'
@@ -424,7 +473,7 @@ EOF
 H=$(tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
 sudo tee /etc/rs-majula/admin.env >/dev/null <<EOF
 RS_ADMIN_SECRET=<RS_ADMIN_SECRET>
-RS_ADMIN_ORIGIN=http://$H:8150
+RS_ADMIN_ORIGIN=https://$H:8150
 RS_ADMIN_DATA=/var/lib/rs-admin
 EOF
 sudo chmod 600 /etc/rs-majula/admin.env
@@ -441,7 +490,7 @@ WorkingDirectory=/opt/rs-majula/current
 EnvironmentFile=/etc/rs-majula/admin.env
 StateDirectory=rs-admin
 StateDirectoryMode=0700
-ExecStart=/opt/rs-majula/current/rs-admin --worlds /etc/rs-majula/admin-worlds.json --https false --log-format json
+ExecStart=/opt/rs-majula/current/rs-admin --worlds /etc/rs-majula/admin-worlds.json --https true --log-format json
 Restart=always
 RestartSec=5
 
@@ -449,21 +498,21 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
 sudo systemctl daemon-reload && sudo systemctl enable --now rs-admin
-sudo tailscale serve --bg --http=8150 http://127.0.0.1:8150
+sudo tailscale serve --bg --https=8150 http://127.0.0.1:8150     # HTTPS on the tailnet; the certificate comes on the first visit
 
 # your account (asks for a password, 12+ characters). Must be your in-game name, and that
 # player must already have staff level 1+; a world has to be up to check it.
 sudo systemd-run --pty --quiet --collect -p User=rs -p EnvironmentFile=/etc/rs-majula/admin.env \
   /opt/rs-majula/current/rs-admin --worlds /etc/rs-majula/admin-worlds.json user add <YourName> --role maintainer
-echo "http://$H:8150"
+echo "https://$H:8150"
 ```
 
 Open that address on a device signed in to the tailnet, sign in, and scan the QR code with an authenticator app. Every sign-in after that asks for its six-digit code.
 
-- Roles follow the game's staff levels. `trial` and `moderator` (1) kick, mute and ban, look players up and free stuck sessions, but change nobody's account. `admin` (2) can also reboot, broadcast, send stuck players home, reset passwords, restore items, roll saves back and change the hiscores. `maintainer` (3) can do everything, including managing staff accounts, changing players' stats and items, posting news and reloading scripts. Add staff the same way. Each one needs a tailnet invite plus an access rule to `tag:world:443`, since only admins reach us-east today.
+- Roles follow the game's staff levels. `trial` and `moderator` (1) kick, mute and ban, look players up and free stuck sessions, but change nobody's account. `admin` (2) can also reboot, broadcast, send stuck players home, reset passwords, restore items, roll saves back and change the hiscores. `maintainer` (3) can do everything, including managing staff accounts, changing players' stats and items, posting news and reloading scripts. Add staff the same way. Each one needs a tailnet invite plus an access rule to `tag:world:8150`, since only admins reach us-east today.
 - Manage accounts with `rs-admin user list | passwd | role <name> <role> | reset-2fa | disable | enable | remove` (same `sudo -u rs env ...` prefix). No restart is needed.
 - A reboot from the console counts down in game, saves everyone, and exits the world. `Restart=always` then brings it back within 5 seconds.
-- `/var/lib/rs-admin` holds the accounts, cases and their clips, the economy's circulation counts and the audit log (`audit.jsonl`), and the Droplet backups cover it. `journalctl -u rs-admin -f` shows it live. Sessions are kept in memory, so restarting the console signs everyone out.
+- `/var/lib/rs-admin` holds the accounts, cases and their clips, the economy's circulation counts and the audit log (`audit.jsonl`), and the nightly console backup below copies it off the box (on DigitalOcean the Droplet backups cover it too). `journalctl -u rs-admin -f` shows it live. Sessions are kept in memory, so restarting the console signs everyone out.
 
 The account commands run as `rs` with the console's own `admin.env` (its `RS_ADMIN_DATA` folder and `RS_ADMIN_SECRET`) and worlds file, because `user add` asks a world whether the name is game staff. Without them, the account is written somewhere the console never reads, or can't be checked. To shorten them:
 
@@ -473,7 +522,41 @@ rsa user add <Name> --role moderator
 rsa user list
 ```
 
-Plain HTTP is safe on the tailnet, because Tailscale's WireGuard tunnel encrypts it. HTTPS (`sudo tailscale serve --bg 8150`, `--https true`, and an `https://$H` origin) needs Tailscale to get a Let's Encrypt certificate. On 2026-10-20 that failed for us-east: the order came back invalid, and then the rate limit kicked in (5 failures an hour, and every page load retries). Try it again only with no console tab open.
+The console is served over HTTPS: `tailscale serve` gets a Let's Encrypt certificate for the box's `ts.net` name on the first visit. If that order fails, close every console tab before trying again. Each page load retries, and Let's Encrypt allows only 5 failures an hour.
+
+**Console backup.** `/var/lib/rs-admin` isn't in the database dump, and on netcup no server backup covers it, so copy it nightly to the same bucket. On us-east, first paste db's rclone settings (`sudo cat /root/.config/rclone/rclone.conf` on db) into the same file. The backup holds staff password hashes and 2FA secrets, so keep the bucket private:
+
+```bash
+sudo apt install -y rclone
+sudo mkdir -p /root/.config/rclone
+sudo nano /root/.config/rclone/rclone.conf     # paste, then Ctrl+O, Enter, Ctrl+X
+sudo chmod 600 /root/.config/rclone/rclone.conf
+sudo tee /usr/local/bin/admin-backup.sh >/dev/null <<'EOF'
+#!/bin/sh
+set -e
+f=/var/backups/rs-admin-$(date +%F).tar.gz
+tar -czf "$f" -C /var/lib rs-admin
+rclone copy "$f" spaces:rustcity-backups/admin/
+rclone delete --min-age 30d spaces:rustcity-backups/admin/
+find /var/backups -name 'rs-admin-*.tar.gz' -mtime +14 -delete
+EOF
+sudo chmod 700 /usr/local/bin/admin-backup.sh
+sudo tee /etc/systemd/system/admin-backup.service >/dev/null <<'EOF'
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/admin-backup.sh
+EOF
+sudo tee /etc/systemd/system/admin-backup.timer >/dev/null <<'EOF'
+[Timer]
+OnCalendar=*-*-* 04:15:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+sudo systemctl daemon-reload && sudo systemctl enable --now admin-backup.timer
+sudo systemctl start admin-backup.service && sudo rclone ls spaces:rustcity-backups/admin/
+```
 
 **Replays.** Each world records every session for 7 days (`RS_REPLAY_DAYS` in the world env to change it, `0` to stop), a few KB per minute of play, into `replays` / `replay_chunks` on db; the nightly dump above leaves `replay_chunks` out. The console plays them on each world's public `/replay` page, which is why the worlds file lists a `client` address per world.
 
@@ -507,13 +590,13 @@ echo 'RS_ADMIN_WEB_URL=http://<db tailnet IP>:8190' | sudo tee -a /etc/rs-majula
 sudo systemctl restart rs-admin
 ```
 
-Uploads live only on db's disk in `/var/lib/rs-web/media`, not in the nightly database dump, so the weekly droplet backup is what covers them.
+Uploads live only on db's disk in `/var/lib/rs-web/media`, not in the database dump. The nightly backup copies them to the bucket's media/ folder (Step 3).
 
 Without the secret, `rs-web` keeps running with its admin API off and logs a warning. Without `RS_ADMIN_WEB_URL`, the console's News page says it can't reach the website.
 
 ### Shutting down and starting worlds
 
-Maintainers can shut a world down from the console's **Worlds** page and turn it back on with **Start**. A shutdown counts down in game, saves everyone, then exits with code 3, which systemd is told not to restart. **Start** runs `systemctl start` for the world's unit, which a polkit rule allows the `rs` user for world units only. A fresh setup gets the exit code from the service file above and each world's `unit` from `admin-worlds.json`. On a server set up before them, run this once on **us-east**:
+Maintainers can shut a world down from the console's **Worlds** page and turn it back on with **Start**. A shutdown counts down in game, saves everyone, then exits with code 3, which systemd is told not to restart. **Start** runs `systemctl start` for the world's unit, which a polkit rule allows the `rs` user for world units only. A fresh setup gets the exit code from the service file above and each world's `unit` from `admin-worlds.json`. Every us-east still needs the polkit rule, new or old, so run this once on **us-east**:
 
 ```bash
 # systemd leaves a world off when it exits with code 3
@@ -598,7 +681,7 @@ What has to be true for the mesh to form:
 
 1. `RS_CLUSTER_HOSTS` lists all 4 nodes at us-east's Tailscale address, and `RS_NODE_HOST` is that same address (Step 4 fills both in).
 2. `RS_COOKIE` is the same for all 4. Anyone holding it who can reach a node can run code on it, so treat it like a root password.
-3. EPMD (4369) and ports 9100-9110 stay off the internet: the cloud firewall only opens 443.
+3. EPMD (4369) and ports 9100-9110 stay off the internet: the firewall only opens 443.
 
 Check, from your PC:
 
@@ -795,7 +878,7 @@ sudo nginx -t && sudo systemctl reload nginx
 
 ### 6d. DNS records (Cloudflare → DNS → Records)
 
-In **Cloudflare** (not DigitalOcean): **DNS → Records → Add record**, once per row, each with **Proxied** on. Only A records are needed; Cloudflare serves IPv6 to visitors itself. Each IPv4 is the public `ipv4` shown next to the Droplet in the DigitalOcean dashboard (not the `100.x` Tailscale address).
+In **Cloudflare** (not your server host): **DNS → Records → Add record**, once per row, each with **Proxied** on. Only A records are needed; Cloudflare serves IPv6 to visitors itself. Each IPv4 is the public `ipv4` of the server, from the netcup SCP or next to the Droplet in the DigitalOcean dashboard (not the `100.x` Tailscale address).
 
 | Type | Name | IPv4 address |
 | --- | --- | --- |
@@ -912,13 +995,13 @@ sudo -u postgres psql rs_majula -c "SELECT node_id, players, updated_at FROM wor
 ```
 
 - The website sends `nosniff`, a referrer policy and `frame-ancestors 'self'`, so no other site can frame its pages. Each world's client page can only be framed by the website (`--site-origin`), and its WebSockets only accept pages that world served, so a copy of the client on another site can't connect.
-- Once a month, compare [Cloudflare's IP ranges](https://www.cloudflare.com/ips/) with the cloud firewall's 443 rule. If Cloudflare added a range, add it there and re-run the ufw loop on both servers, which skips the rules it already has.
+- Once a month, compare [Cloudflare's IP ranges](https://www.cloudflare.com/ips/) with the ufw rules (and DigitalOcean's cloud firewall 443 rule, if you use it). If Cloudflare added a range, re-run the ufw loop on both servers, which skips the rules it already has, and on DigitalOcean add it to the cloud firewall too.
 - The staff console and the worlds' admin APIs are never on the internet: the console is reachable only over the tailnet, and the admin APIs only on `127.0.0.1`. Console accounts are separate from game accounts, need an authenticator app, and lock for 15 minutes after 5 wrong passwords.
 - Never pass secrets as flags. The env files are mode 600 and root-owned.
 
 ## Costs
 
-Expect about $235 a month plus roughly $10-15 a year for the domain. Server and backup prices are from [DigitalOcean's pricing page](https://www.digitalocean.com/pricing/droplets) as of today; the domain and Spaces figures are approximate, from memory.
+On DigitalOcean, expect about $235 a month plus roughly $10-15 a year for the domain. Server and backup prices are from [DigitalOcean's pricing page](https://www.digitalocean.com/pricing/droplets) as of today; the domain and Spaces figures are approximate, from memory.
 
 | Item | Cost |
 | --- | --- |
@@ -930,3 +1013,5 @@ Expect about $235 a month plus roughly $10-15 a year for the domain. Server and 
 | DigitalOcean Spaces for database dumps | \\\~$5 / month |
 | Tailscale (personal plan) | Free |
 | Grafana Cloud (free tier: metrics, logs, alerts) | Free |
+
+On netcup, the two root servers' monthly prices (in netcup's customer panel) replace the db, us-east and Droplet backup rows. netcup has no server backups to pay for, and the Spaces bucket stays for the nightly backups.
