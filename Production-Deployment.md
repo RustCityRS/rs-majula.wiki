@@ -749,7 +749,15 @@ GRANT SELECT (id, display_name, password_hash, muted_until, banned_until, reset_
 GRANT UPDATE (password_hash, reset_code_hash, reset_code_until) ON players TO rs_web;
 GRANT SELECT, INSERT, UPDATE ON appeals TO rs_web;
 GRANT SELECT (id, moderator_id, target_id, action, hours, reason, created_at) ON moderation_logs TO rs_web;
-GRANT SELECT, INSERT ON login_failures TO rs_web;
+GRANT SELECT, INSERT, DELETE ON login_failures TO rs_web;
+GRANT SELECT, INSERT, UPDATE ON recovery_requests TO rs_web;
+-- the account page (/account) and the Message Centre (/messages)
+GRANT SELECT, DELETE ON players TO rs_web;
+GRANT SELECT ON login_logs, player_saves, save_history, hiscores, chat_logs, session_logs, wealth_events, snapshots TO rs_web;
+GRANT SELECT (id, player_id, node_id, started_at, ended_at, duration_ms) ON replays TO rs_web;
+GRANT SELECT (node_id) ON moderation_logs TO rs_web;
+GRANT SELECT, INSERT, UPDATE (read_at) ON staff_messages TO rs_web;
+GRANT SELECT, DELETE ON friends, ignores TO rs_web;
 SQL
 ```
 
@@ -764,6 +772,21 @@ GRANT UPDATE (password_hash, reset_code_hash, reset_code_until) ON players TO rs
 GRANT SELECT, INSERT, UPDATE ON appeals TO rs_web;
 GRANT SELECT (id, moderator_id, target_id, action, hours, reason, created_at) ON moderation_logs TO rs_web;
 GRANT SELECT, INSERT ON login_failures TO rs_web;
+SQL
+```
+
+**On a website set up before the account page and Message Centre**, add these grants once, on db. Until then, logging in on `/messages`, `/account`, `/appeal` or `/recover` fails with a server error:
+
+```bash
+sudo -u postgres psql rs_majula <<'SQL'
+GRANT DELETE ON login_failures TO rs_web;
+GRANT SELECT, INSERT, UPDATE ON recovery_requests TO rs_web;
+GRANT SELECT, DELETE ON players TO rs_web;
+GRANT SELECT ON login_logs, player_saves, save_history, hiscores, chat_logs, session_logs, wealth_events, snapshots TO rs_web;
+GRANT SELECT (id, player_id, node_id, started_at, ended_at, duration_ms) ON replays TO rs_web;
+GRANT SELECT (node_id) ON moderation_logs TO rs_web;
+GRANT SELECT, INSERT, UPDATE (read_at) ON staff_messages TO rs_web;
+GRANT SELECT, DELETE ON friends, ignores TO rs_web;
 SQL
 ```
 
