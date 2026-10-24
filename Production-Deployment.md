@@ -299,7 +299,7 @@ JAGGRAB is pinned to `43700 + node` on purpose. Its default is game port + 1, wh
 - **Fixed:** the world server applied its per-IP limits (2 game, 16 HTTP connections in release) to the raw socket address, so behind nginx every player looked like `127.0.0.1` and a world would admit 2 players total. New option `--real-ip-header x-real-ip` reads the client IP that nginx forwards and uses it for the HTTP limit, the game-connection limit and login rate limiting. Tested locally: 6 WebSockets with one forwarded IP hit the limit, 6 with distinct IPs were all admitted.
 - **Added:** `--log-format json`, `--no-log-file` and a Prometheus `/metrics` endpoint on `127.0.0.1:8170 + node` (tick time, players, connections, memory), plus `deploy/grafana` (Alloy config, dashboard, alert queries). Tested end to end with Alloy, Prometheus and Loki, including the journal pickup of `rs-world@<node>` units under systemd. Uncommitted on `feat/website`; the world unit's flags need it, or `rs-server` refuses to start.
 - **Added:** the website serves Prometheus metrics on `127.0.0.1:8160` (requests by route and status, response times, registrations), takes `--log-format json`, and finishes open requests on SIGTERM. `deploy/grafana/web.alloy` ships it from db, and the dashboard has a Website row. Tested locally against a running `rs-web`; uncommitted on `feat/website`.
-- Added: the staff console (`rs-admin`) and a private admin API on every world (`127.0.0.1`, port `8270 + node`). Requests are HMAC-signed with `RS_ADMIN_SECRET`, and release worlds refuse to start without it, so `common.env` needs it before this release goes out. Uncommitted.
+- Added: the staff console (`rs-console`) and a private admin API on every world (`127.0.0.1`, port `8270 + node`). Requests are HMAC-signed with `RS_ADMIN_SECRET`, and release worlds refuse to start without it, so `common.env` needs it before this release goes out. Uncommitted.
 - Both changes are uncommitted on `feat/website`, with README updates and unit tests.
 
 ### Build on your PC
@@ -310,11 +310,11 @@ In Git Bash, from the repo root. The repo's `rs-web/worlds.json` stays your loca
 V=v0.1.13    # any name for this release
 MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src \
   -e REV=289 -e RUSTFLAGS="-C target-cpu=x86-64-v3" -e CARGO_TARGET_DIR=/src/target/linux \
-  rust:1 cargo build --release -p rs-server -p rs-web -p rs-admin
+  rust:1 cargo build --release -p rs-server -p rs-web -p rs-console
 
 # package: binaries + game assets + website files
 rm -rf pkg && mkdir -p pkg/content pkg/public pkg/web
-cp target/linux/release/rs-server target/linux/release/rs-web target/linux/release/rs-admin pkg/
+cp target/linux/release/rs-server target/linux/release/rs-web target/linux/release/rs-console pkg/
 cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 public/mapview.js pkg/public/ && cp -r deploy/grafana pkg/ && cp deploy/patch.py pkg/
 cp -r rs-web/templates rs-web/public rs-web/worlds.json pkg/web/
 tar -czf rs-majula-$V.tar.gz -C pkg .
@@ -359,7 +359,7 @@ On **us-east**:
 V=v0.1.13; R=/opt/rs-majula/releases/$V
 sudo mkdir -p $R/rs-ether
 sudo tar -xzf ~/rs-majula-$V.tar.gz -C $R
-sudo chmod +x $R/rs-server $R/rs-web $R/rs-admin     # Windows-made tarballs lose the executable flag
+sudo chmod +x $R/rs-server $R/rs-web $R/rs-console     # Windows-made tarballs lose the executable flag
 sudo tar -xzf ~/rs-ether-$V.tar.gz -C $R/rs-ether --strip-components=1
 sudo sh -c "cd $R && python3 patch.py"     # new login key + a login id per browser; patches public/289/client.js
 sudo chown -R rs:rs $R && sudo ln -sfn $R /opt/rs-majula/current
@@ -457,7 +457,7 @@ sudo journalctl -u rs-world@10 -f      # Ctrl+C stops watching, not the world
 
 ### Staff console, on us-east
 
-The staff console (`rs-admin`) reboots, broadcasts, kicks, mutes and bans across all 4 worlds from one page, phones included. It runs next to the worlds and calls their admin APIs on `127.0.0.1` (the table above). It is served only on the tailnet, at `https://us-east.<tailnet>.ts.net:8150`, and never through nginx or Cloudflare.
+The staff console (`rs-console`) reboots, broadcasts, kicks, mutes and bans across all 4 worlds from one page, phones included. It runs next to the worlds and calls their admin APIs on `127.0.0.1` (the table above). It is served only on the tailnet, at `https://us-east.<tailnet>.ts.net:8150`, and never through nginx or Cloudflare.
 
 In the Tailscale admin console, **DNS**: turn on MagicDNS and, for the console's HTTPS, **HTTPS Certificates** (once). Then on us-east, pasting `RS_ADMIN_SECRET` from Step 3:
 
@@ -478,7 +478,7 @@ RS_ADMIN_DATA=/var/lib/rs-admin
 EOF
 sudo chmod 600 /etc/rs-majula/admin.env
 
-sudo tee /etc/systemd/system/rs-admin.service >/dev/null <<'EOF'
+sudo tee /etc/systemd/system/rs-console.service >/dev/null <<'EOF'
 [Unit]
 Description=rs-majula staff console
 After=network-online.target tailscaled.service
@@ -490,34 +490,34 @@ WorkingDirectory=/opt/rs-majula/current
 EnvironmentFile=/etc/rs-majula/admin.env
 StateDirectory=rs-admin
 StateDirectoryMode=0700
-ExecStart=/opt/rs-majula/current/rs-admin --worlds /etc/rs-majula/admin-worlds.json --https true --log-format json
+ExecStart=/opt/rs-majula/current/rs-console --worlds /etc/rs-majula/admin-worlds.json --https true --log-format json
 Restart=always
 RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
 EOF
-sudo systemctl daemon-reload && sudo systemctl enable --now rs-admin
+sudo systemctl daemon-reload && sudo systemctl enable --now rs-console
 sudo tailscale serve --bg --https=8150 http://127.0.0.1:8150     # HTTPS on the tailnet; the certificate comes on the first visit
 
 # your account (asks for a password, 12+ characters). Must be your in-game name, and that
 # player must already have staff level 1+; a world has to be up to check it.
 sudo systemd-run --pty --quiet --collect -p User=rs -p EnvironmentFile=/etc/rs-majula/admin.env \
-  /opt/rs-majula/current/rs-admin --worlds /etc/rs-majula/admin-worlds.json user add <YourName> --role maintainer
+  /opt/rs-majula/current/rs-console --worlds /etc/rs-majula/admin-worlds.json user add <YourName> --role maintainer
 echo "https://$H:8150"
 ```
 
 Open that address on a device signed in to the tailnet, sign in, and scan the QR code with an authenticator app. Every sign-in after that asks for its six-digit code.
 
 - Roles follow the game's staff levels. `trial` and `moderator` (1) kick, mute and ban, look players up and free stuck sessions, but change nobody's account. `admin` (2) can also reboot, broadcast, send stuck players home, reset passwords, restore items, roll saves back and change the hiscores. `maintainer` (3) can do everything, including managing staff accounts, changing players' stats and items, posting news and reloading scripts. Add staff the same way. Each one needs a tailnet invite plus an access rule to `tag:world:8150`, since only admins reach us-east today.
-- Manage accounts with `rs-admin user list | passwd | role <name> <role> | reset-2fa | disable | enable | remove` (same `sudo -u rs env ...` prefix). No restart is needed.
+- Manage accounts with `rs-console user list | passwd | role <name> <role> | reset-2fa | disable | enable | remove` (same `sudo -u rs env ...` prefix). No restart is needed.
 - A reboot from the console counts down in game, saves everyone, and exits the world. `Restart=always` then brings it back within 5 seconds.
-- `/var/lib/rs-admin` holds the accounts, cases and their clips, the economy's circulation counts and the audit log (`audit.jsonl`), and the nightly console backup below copies it off the box (on DigitalOcean the Droplet backups cover it too). `journalctl -u rs-admin -f` shows it live. Sessions are kept in memory, so restarting the console signs everyone out.
+- `/var/lib/rs-admin` holds the accounts, cases and their clips, the economy's circulation counts and the audit log (`audit.jsonl`), and the nightly console backup below copies it off the box (on DigitalOcean the Droplet backups cover it too). `journalctl -u rs-console -f` shows it live. Sessions are kept in memory, so restarting the console signs everyone out.
 
 The account commands run as `rs` with the console's own `admin.env` (its `RS_ADMIN_DATA` folder and `RS_ADMIN_SECRET`) and worlds file, because `user add` asks a world whether the name is game staff. Without them, the account is written somewhere the console never reads, or can't be checked. To shorten them:
 
 ```bash
-echo "alias rsa='sudo systemd-run --pty --quiet --collect -p User=rs -p EnvironmentFile=/etc/rs-majula/admin.env /opt/rs-majula/current/rs-admin --worlds /etc/rs-majula/admin-worlds.json'" >> ~/.bashrc && source ~/.bashrc
+echo "alias rsa='sudo systemd-run --pty --quiet --collect -p User=rs -p EnvironmentFile=/etc/rs-majula/admin.env /opt/rs-majula/current/rs-console --worlds /etc/rs-majula/admin-worlds.json'" >> ~/.bashrc && source ~/.bashrc
 rsa user add <Name> --role moderator
 rsa user list
 ```
@@ -587,7 +587,7 @@ On **us-east**, paste the line the last command printed:
 
 ```bash
 echo 'RS_ADMIN_WEB_URL=http://<db tailnet IP>:8190' | sudo tee -a /etc/rs-majula/admin.env >/dev/null
-sudo systemctl restart rs-admin
+sudo systemctl restart rs-console
 ```
 
 Uploads live only on db's disk in `/var/lib/rs-web/media`, not in the database dump. The nightly backup copies them to the bucket's media/ folder (Step 3).
@@ -631,7 +631,7 @@ EOF
 grep -c '"unit"' /etc/rs-majula/admin-worlds.json   # expect 4, one per world
 
 # the console reads the file only when it starts
-sudo systemctl restart rs-admin
+sudo systemctl restart rs-console
 ```
 
 The `grep` count must equal the number of worlds before the restart: a world without a `unit` shows "can't be started from the console" when you press **Start**. If the test line prints "Access denied", polkit is too old for `.rules` files (`pkaction --version` below 0.106).
@@ -939,7 +939,7 @@ Phase 1 is all code work on your machine; nothing needs buying until its gate pa
    sudo cp /opt/rs-majula/current/grafana/config.alloy /etc/alloy/config.alloy && sudo systemctl reload alloy     # us-east only
    sudo cp /opt/rs-majula/current/grafana/web.alloy /etc/alloy/config.alloy && sudo systemctl reload alloy        # db only
    sudo systemctl restart rs-web     # db only
-   sudo systemctl restart rs-admin   # us-east only (signs staff out of the console)
+   sudo systemctl restart rs-console   # us-east only (signs staff out of the console)
 ```
 
 1. Restart the worlds onto it, one at a time so a members and a free world stay up. Either use the staff console (Worlds, tick the world, Reboot, 5 min; the Stagger option spaces several worlds apart), or log in as staff and type `::slowreboot 300` (players get a 5-minute countdown, then systemd restarts the world), or from the shell (no countdown, everyone saved and logged out):
@@ -960,7 +960,7 @@ Phase 1 is all code work on your machine; nothing needs buying until its gate pa
 ```bash
 ls /opt/rs-majula/releases                                   # pick the previous one
 sudo ln -sfn /opt/rs-majula/releases/<previous> /opt/rs-majula/current
-sudo systemctl restart 'rs-world@*' rs-admin                # us-east
+sudo systemctl restart 'rs-world@*' rs-console                # us-east
 sudo systemctl restart rs-web                               # db
 ```
 
