@@ -11,6 +11,58 @@ Every release needs these four things true first:
 - [ ] Any new migration in `rs-db/migrations` is backward compatible: worlds still on the old release run against the new schema until they restart.
 - [ ] Anything outside the package (systemd units, `/etc/rs-majula/*.env`, nginx) that the release needs is noted, and gets applied before step 4.
 
+**First release with the console named `rs-console` (once):** in step 4 on us-east, run this in place of `sudo systemctl restart rs-console`. It swaps the console's systemd unit, lets older releases still be rolled back to, and fixes the `rsa` alias. The data folder, `admin.env` and `admin-worlds.json` stay as they are:
+
+```bash
+for r in /opt/rs-majula/releases/*; do [ -e $r/rs-admin ] && [ ! -e $r/rs-console ] && sudo ln -s rs-admin $r/rs-console; done
+sudo systemctl disable --now rs-admin
+sudo sed 's|current/rs-admin |current/rs-console |' /etc/systemd/system/rs-admin.service | sudo tee /etc/systemd/system/rs-console.service >/dev/null
+sudo rm /etc/systemd/system/rs-admin.service
+sudo systemctl daemon-reload && sudo systemctl enable --now rs-console
+systemctl is-active rs-console     # expect active
+sed -i 's|current/rs-admin |current/rs-console |' ~/.bashrc && source ~/.bashrc
+```
+
+**First release with the staff console only:** before step 4, add `RS_ADMIN_SECRET=<RS_ADMIN_SECRET>` (`openssl rand -hex 32`, saved with the other secrets) to `/etc/rs-majula/common.env` on us-east. Then set up the console as in the Production Deployment Plan, Step 4, "Staff console, on us-east". Without the secret, the new worlds refuse to start.
+
+**First release with maintainer tools and news (once):** after the release is installed on both servers, do the Production Deployment Plan, Step 4, "Maintainer tools and news" once. It gives `rs-web` the console secret, its admin port and a folder for news images and videos, grants the website's database login the news writes, and points the console at it. Player stats and items need nothing extra: they work once the worlds run the new release.
+
+**First release with appeals, password recovery and the economy tools only:**
+
+- Step 4's migrations run up to `0018_hiscores_pmods`. Worlds still on the old release keep running on them.
+- Right after the switch on db, add the website's appeal and recovery grants once: Production Deployment Plan, Step 6b, "On a website set up before appeals and password recovery". Until then `/appeal` and `/recover` fail with a database error.
+- Appeals and news need the console to reach the website's admin API. If `grep RS_ADMIN_WEB_URL /etc/rs-majula/admin.env` on us-east prints nothing, do the Production Deployment Plan, Step 4, "Maintainer tools and news" once. Until then the console says it "isn't set up to reach the website (--web-url)" and takes in no appeals.
+- Replays, live spectating and the Investigate map need each world's public address (`client`) in the console's worlds file. If `grep -c client /etc/rs-majula/admin-worlds.json` on us-east prints 0, add them with the block below. Until then the map says "No online world has a public address".
+- Each world logs trades, stakes, drops and pickups once it runs the new release, and the console counts the tracked items every 15 minutes into `/var/lib/rs-admin`. Nothing to set up for those.
+- The console's top role is now `maintainer` (was `developer`). Existing accounts carry over, and `--role developer` still works.
+- Tell staff: Send home is admin-only now, and moderators change nobody's account. Player moderators (staff level 1) are ranked on the hiscores again; admins and maintainers (2 and up) aren't.
+
+On us-east, give each world in the console's worlds file its public address, then restart the console (it signs staff out):
+
+```bash
+sudo python3 - <<'EOF'
+import json
+p = '/etc/rs-majula/admin-worlds.json'
+worlds = json.load(open(p))
+for w in worlds:
+    w.setdefault('client', f"https://w{w['id']}.rustcity.org")
+json.dump(worlds, open(p, 'w'), indent=2)
+EOF
+cat /etc/rs-majula/admin-worlds.json
+sudo systemctl restart rs-console
+```
+
+A release packaged before 2026-10-21 has no `public/mapview.js`, so the website's World Map and the console's live map are blank (`curl -sI https://w1.rustcity.org/mapview.js` prints 404). Add it to the release the worlds run, then reboot each world from the console:
+
+```bash
+# on your PC, in the repo
+scp public/mapview.js deploy@us-east:~
+
+# on us-east
+R=$(sudo readlink /proc/$(systemctl show -p MainPID --value rs-world@10)/cwd); echo $R
+sudo install -o rs -g rs -m 644 ~/mapview.js $R/public/mapview.js
+```
+
 `db` and `us-east` below are the Tailscale names, reached as `ssh deploy@db` and `ssh deploy@us-east`.
 
 ## 1. Build on your PC
@@ -21,10 +73,10 @@ In Git Bash at the repo root, build Linux binaries in Docker, package them with 
 V=v0.1.14
 MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src \
   -e REV=289 -e RUSTFLAGS="-C target-cpu=x86-64-v3" -e CARGO_TARGET_DIR=/src/target/linux \
-  rust:1 cargo build --release -p rs-server -p rs-web -p rs-admin
+  rust:1 cargo build --release -p rs-server -p rs-web -p rs-console
 
 rm -rf pkg && mkdir -p pkg/content pkg/public pkg/web
-cp target/linux/release/rs-server target/linux/release/rs-web target/linux/release/rs-admin pkg/
+cp target/linux/release/rs-server target/linux/release/rs-web target/linux/release/rs-console pkg/
 cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 public/mapview.js pkg/public/ && cp -r deploy/grafana pkg/ && cp deploy/patch.py pkg/
 cp -r rs-web/templates rs-web/public rs-web/worlds.json pkg/web/
 tar -czf rs-majula-$V.tar.gz -C pkg .
@@ -62,7 +114,7 @@ On **us-east**:
 V=v0.1.14; R=/opt/rs-majula/releases/$V
 sudo mkdir -p $R/rs-ether
 sudo tar -xzf ~/rs-majula-$V.tar.gz -C $R
-sudo chmod +x $R/rs-server $R/rs-web $R/rs-admin     # Windows-made tarballs lose the executable flag
+sudo chmod +x $R/rs-server $R/rs-web $R/rs-console     # Windows-made tarballs lose the executable flag
 sudo tar -xzf ~/rs-ether-$V.tar.gz -C $R/rs-ether --strip-components=1
 sudo sh -c "cd $R && python3 patch.py"     # new login key + a login id per browser; patches public/289/client.js
 sudo chown -R rs:rs $R
@@ -102,7 +154,7 @@ On us-east, running worlds stay on the old release until they restart. The Grafa
 ```bash
 sudo ln -sfn /opt/rs-majula/releases/$V /opt/rs-majula/current
 sudo cp /opt/rs-majula/current/grafana/config.alloy /etc/alloy/config.alloy && sudo systemctl reload alloy
-sudo systemctl restart rs-admin
+sudo systemctl restart rs-console
 ```
 
 **Restart the worlds**, on us-east, in the order 10, 12, 11, 13 (members, free, members, free). Each restart saves and logs out that world's players; the loop waits for the world to tick again before moving on, and stops if one doesn't come back within 5 minutes:
@@ -159,7 +211,7 @@ On **us-east** (restarts every world at once, quickest when something is broken)
 ```bash
 ls /opt/rs-majula/releases                         # pick the previous one
 sudo ln -sfn /opt/rs-majula/releases/<previous> /opt/rs-majula/current
-sudo systemctl restart 'rs-world@*' rs-admin
+sudo systemctl restart 'rs-world@*' rs-console
 ```
 
 On **db**:
