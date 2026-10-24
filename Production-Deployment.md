@@ -767,6 +767,8 @@ GRANT SELECT, INSERT ON login_failures TO rs_web;
 SQL
 ```
 
+**Registration check keys.** In Cloudflare: **Turnstile → Add widget**, hostnames `rustcity.org` and `www.rustcity.org`, mode **Managed**, pre-clearance off. Copy its site key and secret key into `web.env` below. Without them `/create` has no person check; with only one, `rs-web` won't start.
+
 On db, after the tables exist (the migrate step in Step 4). `RS_PEPPER` must match the worlds, or passwords made on the site won't work in game:
 
 ```bash
@@ -777,6 +779,8 @@ RS_DB_NAME=rs_majula
 RS_DB_USER=rs_web
 RS_DB_PASS=<RS_WEB_DB_PASS>
 RS_PEPPER=<RS_PEPPER>
+RS_TURNSTILE_SITE_KEY=<Turnstile site key>
+RS_TURNSTILE_SECRET=<Turnstile secret key>
 EOF
 sudo chmod 600 /etc/rs-majula/web.env
 
