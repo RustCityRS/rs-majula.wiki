@@ -758,6 +758,8 @@ GRANT SELECT (id, player_id, node_id, started_at, ended_at, duration_ms) ON repl
 GRANT SELECT (node_id) ON moderation_logs TO rs_web;
 GRANT SELECT, INSERT, UPDATE (read_at) ON staff_messages TO rs_web;
 GRANT SELECT, DELETE ON friends, ignores TO rs_web;
+-- a player's hiscores ranks (/hiscorepersonal, /index_lite.ws)
+GRANT SELECT ON hiscores_removed TO rs_web;
 SQL
 ```
 
@@ -775,7 +777,7 @@ GRANT SELECT, INSERT ON login_failures TO rs_web;
 SQL
 ```
 
-**On a website set up before the account page and Message Centre**, add these grants once, on db. Until then, logging in on `/messages`, `/account`, `/appeal` or `/recover` fails with a server error:
+**On a website set up before the account page and Message Centre**, add these grants once, on db. Until then, logging in on `/messages`, `/account`, `/appeal` or `/recover` fails with a server error, and so does looking up a player on the hiscores:
 
 ```bash
 sudo -u postgres psql rs_majula <<'SQL'
@@ -787,6 +789,7 @@ GRANT SELECT (id, player_id, node_id, started_at, ended_at, duration_ms) ON repl
 GRANT SELECT (node_id) ON moderation_logs TO rs_web;
 GRANT SELECT, INSERT, UPDATE (read_at) ON staff_messages TO rs_web;
 GRANT SELECT, DELETE ON friends, ignores TO rs_web;
+GRANT SELECT ON hiscores_removed TO rs_web;
 SQL
 ```
 
