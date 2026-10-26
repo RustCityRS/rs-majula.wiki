@@ -216,23 +216,24 @@ The schema is applied later from us-east, once the server is installed (end of S
 
 ### Backups
 
-Nightly dump to DigitalOcean Spaces, kept 14 days on the box and 30 days off it. First, in the DigitalOcean dashboard: **Spaces Object Storage → Create Bucket** in `nyc3`, private, with a unique name (below: `rustcity-backups`), then **API → Spaces Keys → Generate New Key**.
+Nightly dump to a Cloudflare R2 bucket, kept 14 days on the box and 30 days off it. First, in the Cloudflare dashboard: **R2 → Create bucket**, private, named `rustcity-backups`, then **R2 → Manage API tokens → Create token** with Object Read & Write on that bucket only. Note the Access Key ID, the Secret and your account ID.
 
-netcup has no object storage, so use this same Spaces bucket there: rclone reaches it from any server. Any other S3-compatible store works too, with a different `rclone.conf`.
+netcup has no object storage, so the backups go to the Cloudflare R2 bucket: rclone reaches it from any server. Any other S3-compatible store works too, with a different `rclone.conf`.
 
 On db:
 
 ```bash
 sudo apt install -y rclone
-sudo mkdir -p /root/.config/rclone
+sudo mkdir -p /root/.config/rclone /var/backups
 sudo tee /root/.config/rclone/rclone.conf >/dev/null <<'EOF'
-[spaces]
+[r2]
 type = s3
-provider = DigitalOcean
-access_key_id = <SPACES_KEY>
-secret_access_key = <SPACES_SECRET>
-endpoint = nyc3.digitaloceanspaces.com
+provider = Cloudflare
+access_key_id = <KEY_ID>
+secret_access_key = <SECRET>
+endpoint = https://<ACCOUNT_ID>.r2.cloudflarestorage.com
 acl = private
+no_check_bucket = true
 EOF
 sudo chmod 600 /root/.config/rclone/rclone.conf
 
@@ -241,10 +242,10 @@ sudo tee /usr/local/bin/pg-backup.sh >/dev/null <<'EOF'
 set -e
 f=/var/backups/rs_majula-$(date +%F).dump
 runuser -u postgres -- pg_dump -Fc --exclude-table-data=replay_chunks rs_majula > "$f"
-rclone copy "$f" spaces:rustcity-backups/daily/
-rclone delete --min-age 30d spaces:rustcity-backups/daily/
+rclone copy "$f" r2:rustcity-backups/daily/
+rclone delete --min-age 30d r2:rustcity-backups/daily/
 # news uploads: no server backups cover them on netcup
-[ -d /var/lib/rs-web/media ] && rclone copy /var/lib/rs-web/media spaces:rustcity-backups/media/
+[ -d /var/lib/rs-web/media ] && rclone copy /var/lib/rs-web/media r2:rustcity-backups/media/
 find /var/backups -name 'rs_majula-*.dump' -mtime +14 -delete
 touch /var/backups/.last-success
 EOF
@@ -266,7 +267,7 @@ EOF
 sudo systemctl daemon-reload && sudo systemctl enable --now pg-backup.timer
 
 # run one now and check it landed
-sudo systemctl start pg-backup.service && sudo rclone ls spaces:rustcity-backups/daily/
+sudo systemctl start pg-backup.service && sudo rclone ls r2:rustcity-backups/daily/
 ```
 
 Test a restore (before launch, then monthly):
@@ -528,7 +529,7 @@ The console is served over HTTPS: `tailscale serve` gets a Let's Encrypt certifi
 
 ```bash
 sudo apt install -y rclone
-sudo mkdir -p /root/.config/rclone
+sudo mkdir -p /root/.config/rclone /var/backups
 sudo nano /root/.config/rclone/rclone.conf     # paste, then Ctrl+O, Enter, Ctrl+X
 sudo chmod 600 /root/.config/rclone/rclone.conf
 sudo tee /usr/local/bin/admin-backup.sh >/dev/null <<'EOF'
@@ -536,8 +537,8 @@ sudo tee /usr/local/bin/admin-backup.sh >/dev/null <<'EOF'
 set -e
 f=/var/backups/rs-admin-$(date +%F).tar.gz
 tar -czf "$f" -C /var/lib rs-admin
-rclone copy "$f" spaces:rustcity-backups/admin/
-rclone delete --min-age 30d spaces:rustcity-backups/admin/
+rclone copy "$f" r2:rustcity-backups/admin/
+rclone delete --min-age 30d r2:rustcity-backups/admin/
 find /var/backups -name 'rs-admin-*.tar.gz' -mtime +14 -delete
 EOF
 sudo chmod 700 /usr/local/bin/admin-backup.sh
@@ -555,7 +556,7 @@ Persistent=true
 WantedBy=timers.target
 EOF
 sudo systemctl daemon-reload && sudo systemctl enable --now admin-backup.timer
-sudo systemctl start admin-backup.service && sudo rclone ls spaces:rustcity-backups/admin/
+sudo systemctl start admin-backup.service && sudo rclone ls r2:rustcity-backups/admin/
 ```
 
 **Replays.** Each world records every session for 7 days (`RS_REPLAY_DAYS` in the world env to change it, `0` to stop), a few KB per minute of play, into `replays` / `replay_chunks` on db; the nightly dump above leaves `replay_chunks` out. The console plays them on each world's public `/replay` page, which is why the worlds file lists a `client` address per world.
@@ -1044,4 +1045,4 @@ On DigitalOcean, expect about $235 a month plus roughly $10-15 a year for the do
 | Tailscale (personal plan) | Free |
 | Grafana Cloud (free tier: metrics, logs, alerts) | Free |
 
-On netcup, the two root servers' monthly prices (in netcup's customer panel) replace the db, us-east and Droplet backup rows. netcup has no server backups to pay for, and the Spaces bucket stays for the nightly backups.
+On netcup, the two root servers' monthly prices (in netcup's customer panel) replace the db, us-east and Droplet backup rows. netcup has no server backups to pay for, and the R2 bucket for the nightly backups is free up to 10 GB.
