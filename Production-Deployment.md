@@ -16,7 +16,34 @@
 
 Production is 1 domain, 3 Linux servers and 4 worlds: db runs Postgres and the website, us-east runs worlds 1-4 (worlds 1-2 members, worlds 3-4 free-to-play), and edge relays game traffic to us-east. The two code fixes this needed (`--members false` and real client IPs behind a proxy) are done.
 
-<img width="1543" height="1026" alt="production network" src="https://github.com/user-attachments/assets/bcc8cc0d-0263-42f5-9454-6a883e68534f" />
+```mermaid
+flowchart TD
+    players["Players<br/>browser web client"]
+    staff["Staff PC<br/>on the tailnet"]
+
+    subgraph cloudflare["Cloudflare"]
+        dns["DNS for rustcity.org<br/>w1-w4: DNS only, point at edge<br/>rustcity.org, www: proxied"]
+        proxy["Proxy: website only<br/>TLS, HSTS, rate limit on DB pages<br/>Authenticated Origin Pulls to db"]
+    end
+
+    subgraph ovh["OVHcloud, Vint Hill VA"]
+        filter["Anti-DDoS + Edge Network Firewall<br/>lets in 80, 443 and Tailscale only"]
+        edge["edge (VPS-1)<br/>nginx: TLS, sets X-Real-IP<br/>holds no game data, replaceable"]
+    end
+
+    subgraph netcup["netcup"]
+        db["db<br/>nginx :443, Cloudflare only to rs-web<br/>Postgres 17 :5432, tailnet only<br/>nightly backups to Cloudflare R2"]
+        useast["us-east (Manassas VA)<br/>nginx :80, edge only to worlds 1-4<br/>staff console :8150, tailnet only"]
+    end
+
+    players -- "website: rustcity.org, www" --> proxy
+    proxy -- "HTTPS, origin pull certificate" --> db
+    players == "game: wss://w1-w4, DNS only" ==> filter
+    filter ==> edge
+    edge -. "Tailscale, about 3 ms" .-> useast
+    useast -. "Tailscale: 5432, 8190" .-> db
+    staff -. "Tailscale SSH" .-> netcup
+```
 
 The worlds' traffic goes through edge and on to us-east over Tailscale; the website goes through Cloudflare's proxy to db.
 
@@ -1032,6 +1059,14 @@ sudo certbot certonly --cert-name worlds --dns-cloudflare --dns-cloudflare-crede
 nginx on edge terminates TLS, puts the player's address in `X-Real-IP` and keeps its connections to us-east open between requests. Each player holds 2 connections, so the worker limit goes up from Ubuntu's 768. On edge:
 
 ```bash
+sudo tee /etc/nginx/conf.d/00-limits.conf >/dev/null <<'EOF'
+# New WebSockets per address: 10 at once, then 1 a second. Other requests: 60 at once, then 10 a second.
+map $http_upgrade $ws_addr { default $binary_remote_addr; "" ""; }
+limit_req_zone $ws_addr zone=wsnew:10m rate=1r/s;
+limit_req_zone $binary_remote_addr zone=req:10m rate=10r/s;
+limit_req_status 429;
+client_header_timeout 10s;
+EOF
 sudo tee /etc/nginx/conf.d/edge.conf >/dev/null <<'EOF'
 map $http_upgrade $connection_upgrade { default upgrade; "" ""; }
 limit_conn_zone $binary_remote_addr zone=perip:10m;
@@ -1057,6 +1092,8 @@ server {
     ssl_certificate     /etc/letsencrypt/live/worlds/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/worlds/privkey.pem;
     limit_conn perip 32;
+    limit_req zone=wsnew burst=10 nodelay;
+    limit_req zone=req burst=60 nodelay;
 
     location / {
         proxy_pass http://useast;
@@ -1079,6 +1116,8 @@ sudo nginx -t && sudo systemctl reload nginx
 ```
 
 A game WebSocket still gets its own connection (`Connection: upgrade`); only page and cache requests share the kept-open ones. Each request carries its own `X-Real-IP`, so players' addresses never mix.
+
+OVH's filter only stops packet floods, so `00-limits.conf` limits how fast each address can connect. A login opens 2 WebSockets, so players stay well under the limits; anything over them gets `429`. The world's own per-address limits (2 game connections, 5 wrong passwords a minute) still apply behind edge, because it gets the player's address from `X-Real-IP`.
 
 ### 7e. us-east: vhosts for edge
 
@@ -1136,6 +1175,12 @@ for w in 1 2 3 4; do curl -s -o /dev/null -w "w$w %{http_code}\n" --resolve w$w.
 ```
 
 The worlds answer only GET, so `curl -I` (a HEAD request) gets 400 even when everything works.
+
+The connection limit, from your PC. curl sends no real WebSocket key, so the world drops these (`502`) until the limit turns them away (`429`). Wait 10 seconds before logging in.
+
+```bash
+for i in $(seq 15); do curl -s -o /dev/null -w '%{http_code} ' --resolve w1.rustcity.org:443:<edge-ip> -H 'Connection: Upgrade' -H 'Upgrade: websocket' https://w1.rustcity.org/; done; echo   # expect 502s, then 429s near the end
+```
 
 ### 7g. DNS: point the worlds at edge
 
