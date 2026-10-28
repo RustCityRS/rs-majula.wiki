@@ -1,10 +1,53 @@
+## Contents
+
+- [Overview](#overview): what runs where, with the network diagram
+- [Step 1: Buy the domain](#step-1-buy-the-domain): Porkbun, with DNS on Cloudflare
+- [Step 2: Rent two Linux servers](#step-2-rent-two-linux-servers): netcup or DigitalOcean, first login, ufw, Tailscale rules (2a-2e)
+- [Step 3: Set up the database](#step-3-set-up-the-database): Postgres 17 on db, nightly backups (3a)
+- [Step 4: Run the worlds headless on Linux](#step-4-run-the-worlds-headless-on-linux): build, install, configure, staff console, Grafana (4a-4i)
+- [Step 5: Connect the worlds to each other](#step-5-connect-the-worlds-to-each-other): the ether mesh and the end-to-end check
+- [Step 6: Website, DNS records and TLS](#step-6-website-dns-records-and-tls): certificate, website, nginx, DNS, Cloudflare hardening (6a-6e)
+- [Step 7: Game relay (edge)](#step-7-game-relay-edge): the OVH relay for the worlds, its firewall and the rollback (7a-7i)
+- [Product deployment plan](#product-deployment-plan): the four launch phases
+- [Operations](#operations): release process, monitoring, security notes
+- [Costs](#costs)
+
 ## Overview
 
-Production is 1 domain, 2 Linux servers and 4 worlds: db runs Postgres and the website, and us-east runs worlds 1-4: worlds 1-2 members, worlds 3-4 free-to-play. The two code fixes this needed (`--members false` and real client IPs behind a proxy) are done.
+Production is 1 domain, 3 Linux servers and 4 worlds: db runs Postgres and the website, us-east runs worlds 1-4 (worlds 1-2 members, worlds 3-4 free-to-play), and edge relays game traffic to us-east. The two code fixes this needed (`--members false` and real client IPs behind a proxy) are done.
 
-\&#91;embedded content: production topology · 3 servers, 8 worlds\\\]
+```mermaid
+flowchart TD
+    players["Players<br/>browser web client"]
+    staff["Staff PC<br/>on the tailnet"]
 
-Players only ever touch Cloudflare on port 443; nginx on db and us-east hands traffic to the local process, and everything server-to-server (database, ether mesh) stays on the private Tailscale network.
+    subgraph cloudflare["Cloudflare"]
+        dns["DNS for rustcity.org<br/>w1-w4: DNS only, point at edge<br/>rustcity.org, www: proxied"]
+        proxy["Proxy: website only<br/>TLS, HSTS, rate limit on DB pages<br/>Authenticated Origin Pulls to db"]
+    end
+
+    subgraph ovh["OVHcloud, Vint Hill VA"]
+        filter["Anti-DDoS + Edge Network Firewall<br/>lets in 80, 443 and Tailscale only"]
+        edge["edge (VPS-1)<br/>nginx: TLS, sets X-Real-IP<br/>holds no game data, replaceable"]
+    end
+
+    subgraph netcup["netcup"]
+        db["db<br/>nginx :443, Cloudflare only to rs-web<br/>Postgres 17 :5432, tailnet only<br/>nightly backups to Cloudflare R2"]
+        useast["us-east (Manassas VA)<br/>nginx :80, edge only to worlds 1-4<br/>staff console :8150, tailnet only"]
+    end
+
+    players -- "website: rustcity.org, www" --> proxy
+    proxy -- "HTTPS, origin pull certificate" --> db
+    players == "game: wss://w1-w4, DNS only" ==> filter
+    filter ==> edge
+    edge -. "Tailscale, about 3 ms" .-> useast
+    useast -. "Tailscale: 5432, 8190" .-> db
+    staff -. "Tailscale SSH" .-> netcup
+```
+
+The worlds' traffic goes through edge and on to us-east over Tailscale; the website goes through Cloudflare's proxy to db.
+
+Players reach the website through Cloudflare and the worlds through edge, an OVH relay (Step 7), both on port 443. nginx on each box hands traffic to the local process, and everything server-to-server (database, ether mesh, edge to us-east) stays on the private Tailscale network.
 
 ## Step 1: Buy the domain
 
@@ -24,9 +67,9 @@ The names you will create:
 | Hostname | Points at | Cloudflare proxy | Serves |
 | --- | --- | --- | --- |
 | `rustcity.org`, `www` | db | On (orange cloud) | Website, registration, world select |
-| `w1` to `w4.rustcity.org` | us-east | On | Worlds 1-4: web client page + its WebSocket |
+| `w1` to `w4.rustcity.org` | edge (Step 7) | Off (DNS only) | Worlds 1-4: web client page + its WebSocket |
 
-Cloudflare's free proxy only carries HTTP, HTTPS and WebSocket on standard ports, not raw TCP. The browser client works through it. The stock desktop Java client connects over raw TCP on port 43594+, so it is left out at launch (see the open questions).
+Cloudflare's free proxy only carries HTTP, HTTPS and WebSocket on standard ports, and it closes WebSockets when it restarts its servers, so the worlds go through edge instead. Step 6 first points `w1`-`w4` at us-east through the proxy; Step 7 moves them to edge. The stock desktop Java client connects over raw TCP on port 43594+ and isn't supported: it keeps the repo's RSA key, so it can't log in (see Security notes).
 
 ## Step 2: Rent two Linux servers
 
@@ -51,7 +94,7 @@ Each world runs a single-threaded game loop on a fixed tick, so four worlds on f
 
 Create each Droplet in the DigitalOcean dashboard (**Create → Droplets**): **Ubuntu 24.04 (LTS) x64**, the region and plan above, your SSH key, hostname `db` / `us-east`, **IPv4 + IPv6** on, **Monitoring** and **Backups** (weekly) ticked, tag `rs`.
 
-### Firewall (DigitalOcean Cloud Firewall, applied to the `rs` tag)
+#### Firewall (DigitalOcean Cloud Firewall, applied to the `rs` tag)
 
 Do this after 2c, once ssh deploy@db works over Tailscale, because it blocks public SSH. Create it under **Networking → Firewalls**, apply it to the tag `rs` so both Droplets get it, and add only these inbound rules. Outbound can stay open.
 
@@ -72,7 +115,7 @@ Two netcup root servers (RS), which have dedicated cores. us-east is an RS 1000 
 | db | netcup RS, Ubuntu 24.04.5 | Postgres 17, rs-web, nginx |
 | us-east | RS 1000 G12.5, 4 dedicated cores, Ubuntu 24.04.5 | Worlds 1-4 (nodes 10-13), staff console, ether release builds, nginx |
 
-netcup has no tag-based cloud firewall, no automatic server backups and no object storage. So ufw (2c) is the only firewall, and the nightly backups (Step 3, and the staff console's in Step 4) also carry the news uploads and the console data. Leave the firewall in the Server Control Panel (SCP, `servercontrolpanel.de`, Server → Firewall) at netcup's defaults. They only block outgoing mail ports, which nothing here uses.
+netcup has no tag-based cloud firewall, no automatic server backups and no object storage. So ufw (2d) is the only firewall, and the nightly backups (Step 3, and the staff console's in Step 4) also carry the news uploads and the console data. Leave the firewall in the Server Control Panel (SCP, `servercontrolpanel.de`, Server → Firewall) at netcup's defaults. They only block outgoing mail ports, which nothing here uses.
 
 **Install the OS with your SSH key.** First check how each server boots, over `ssh root@<server-ip>` or the SCP's console (Server → Screen):
 
@@ -136,7 +179,7 @@ ssh deploy@db
 
 Once that works for both servers, close public SSH. On DigitalOcean, delete the default SSH (port 22) firewall rule; on netcup, the ufw block below closes it. From then on you reach the servers only through Tailscale.
 
-### Firewall on each server (ufw)
+### 2d. Firewall on each server (ufw)
 
 On netcup this is the only firewall. On DigitalOcean it repeats the cloud firewall's rules on the box itself, so a mistake there doesn't open anything. Run it on db and on us-east, over Tailscale (`ssh deploy@db`): it allows the Tailscale interface first, so your session survives `enable`.
 
@@ -159,7 +202,7 @@ ssh -o ConnectTimeout=5 deploy@<db-public-ip>
 ssh -o ConnectTimeout=5 deploy@<us-east-public-ip>
 ```
 
-### Tailscale access rules
+### 2e. Tailscale access rules
 
 By default every device on your tailnet reaches every port on both servers, so one compromised laptop could reach Postgres. In the Tailscale admin console, under **Machines**, give db the tag `tag:db` and us-east `tag:world` (⋯ → **Edit ACL tags**). Then replace **Access controls** with:
 
@@ -214,7 +257,7 @@ sudo systemctl restart postgresql
 
 The schema is applied later from us-east, once the server is installed (end of Step 4).
 
-### Backups
+### 3a. Backups
 
 Nightly dump to a Cloudflare R2 bucket, kept 14 days on the box and 30 days off it. First, in the Cloudflare dashboard: **R2 → Create bucket**, private, named `rustcity-backups`, then **R2 → Manage API tokens → Create token** with Object Read & Write on that bucket only. Note the Access Key ID, the Secret and your account ID.
 
@@ -294,16 +337,17 @@ Each world is one `rs-server` process run by systemd with `--no-tui`, logging to
 
 JAGGRAB is pinned to `43700 + node` on purpose. Its default is game port + 1, which is the next world's game port, so two worlds on one box would fight over it.
 
-### Code status
+### 4a. Code status
 
 - **Fixed:** `--members` was a flag that could only be `true`, so free-to-play worlds couldn't start. It now takes a value: `--members false`.
 - **Fixed:** the world server applied its per-IP limits (2 game, 16 HTTP connections in release) to the raw socket address, so behind nginx every player looked like `127.0.0.1` and a world would admit 2 players total. New option `--real-ip-header x-real-ip` reads the client IP that nginx forwards and uses it for the HTTP limit, the game-connection limit and login rate limiting. Tested locally: 6 WebSockets with one forwarded IP hit the limit, 6 with distinct IPs were all admitted.
-- **Added:** `--log-format json`, `--no-log-file` and a Prometheus `/metrics` endpoint on `127.0.0.1:8170 + node` (tick time, players, connections, memory), plus `deploy/grafana` (Alloy config, dashboard, alert queries). Tested end to end with Alloy, Prometheus and Loki, including the journal pickup of `rs-world@<node>` units under systemd. Uncommitted on `feat/website`; the world unit's flags need it, or `rs-server` refuses to start.
-- **Added:** the website serves Prometheus metrics on `127.0.0.1:8160` (requests by route and status, response times, registrations), takes `--log-format json`, and finishes open requests on SIGTERM. `deploy/grafana/web.alloy` ships it from db, and the dashboard has a Website row. Tested locally against a running `rs-web`; uncommitted on `feat/website`.
-- Added: the staff console (`rs-console`) and a private admin API on every world (`127.0.0.1`, port `8270 + node`). Requests are HMAC-signed with `RS_ADMIN_SECRET`, and release worlds refuse to start without it, so `common.env` needs it before this release goes out. Uncommitted.
-- Both changes are uncommitted on `feat/website`, with README updates and unit tests.
+- **Added:** `--log-format json`, `--no-log-file` and a Prometheus `/metrics` endpoint on `127.0.0.1:8170 + node` (tick time, players, connections, memory), plus `deploy/grafana` (Alloy config, dashboard, alert queries). Tested end to end with Alloy, Prometheus and Loki, including the journal pickup of `rs-world@<node>` units under systemd. The world unit's flags need it, or `rs-server` refuses to start.
+- **Added:** the website serves Prometheus metrics on `127.0.0.1:8160` (requests by route and status, response times, registrations), takes `--log-format json`, and finishes open requests on SIGTERM. `deploy/grafana/web.alloy` ships it from db, and the dashboard has a Website row.
+- **Added:** the staff console (`rs-console`) and a private admin API on every world (`127.0.0.1`, port `8270 + node`). Requests are HMAC-signed with `RS_ADMIN_SECRET`, and release worlds refuse to start without it, so `common.env` needs it.
 
-### Build on your PC
+All of these are on `main`.
+
+### 4b. Build on your PC
 
 In Git Bash, from the repo root. The repo's `rs-web/worlds.json` stays your local dev list; production uses its own copy on db (Step 6b).
 
@@ -329,7 +373,7 @@ scp rs-ether-src.tar.gz deploy@us-east:~
 
 The portable `x86-64-v3` CPU target replaces `.cargo/config.toml`'s `target-cpu=native`, so one build runs on db and us-east.
 
-### Build the ether release, on us-east
+### 4c. Build the ether release, on us-east
 
 An Erlang release only runs on a system at least as new as the one it was built on, so build it on us-east, the box that runs it. One built elsewhere can fail with "GLIBC\_2.43 not found", and then the worlds log "Ether connect failed" and never open their web ports. `rs-ether` needs Elixir 1.15+, newer than Ubuntu's apt package, so it comes from [mise](https://mise.jdx.dev/).
 
@@ -352,7 +396,7 @@ cd ~
 
 The tarball stays on us-east, where the install below unpacks it.
 
-### Install the release, on db and us-east
+### 4d. Install the release, on db and us-east
 
 On **us-east**:
 
@@ -377,7 +421,7 @@ sudo cp /etc/rs-majula/worlds.json $R/web/worlds.json
 sudo chown -R rs:rs $R && sudo ln -sfn $R /opt/rs-majula/current
 ```
 
-### Configure and start the worlds, on us-east
+### 4e. Configure and start the worlds, on us-east
 
 Shared settings. Paste your four secrets from Step 3 in place of the `<...>` values; the Tailscale addresses fill themselves in:
 
@@ -456,7 +500,7 @@ systemctl status 'rs-world@*' --no-pager
 sudo journalctl -u rs-world@10 -f      # Ctrl+C stops watching, not the world
 ```
 
-### Staff console, on us-east
+### 4f. Staff console, on us-east
 
 The staff console (`rs-console`) reboots, broadcasts, kicks, mutes and bans across all 4 worlds from one page, phones included. It runs next to the worlds and calls their admin APIs on `127.0.0.1` (the table above). It is served only on the tailnet, at `https://us-east.<tailnet>.ts.net:8150`, and never through nginx or Cloudflare.
 
@@ -561,7 +605,7 @@ sudo systemctl start admin-backup.service && sudo rclone ls r2:rustcity-backups/
 
 **Replays.** Each world records every session for 7 days (`RS_REPLAY_DAYS` in the world env to change it, `0` to stop), a few KB per minute of play, into `replays` / `replay_chunks` on db; the nightly dump above leaves `replay_chunks` out. The console plays them on each world's public `/replay` page, which is why the worlds file lists a `client` address per world.
 
-### Maintainer tools and news
+### 4g. Maintainer tools and news
 
 Maintainers get two more things in the console: **Stats and items** on each player's page (set stats, give or take items in the backpack or bank, move them), and a **News** page that posts to the website: written in Markdown, with images, GIFs and videos (up to 50 MB each) uploaded alongside. The worlds handle the first with nothing to set up: a logged-in player is changed live, a logged-out one through their save under a brief session claim, so they can't log in mid-change. News goes through `rs-web`'s own admin API, signed with the same `RS_ADMIN_SECRET`, which needs setting up once.
 
@@ -595,7 +639,7 @@ Uploads live only on db's disk in `/var/lib/rs-web/media`, not in the database d
 
 Without the secret, `rs-web` keeps running with its admin API off and logs a warning. Without `RS_ADMIN_WEB_URL`, the console's News page says it can't reach the website.
 
-### Shutting down and starting worlds
+### 4h. Shutting down and starting worlds
 
 Maintainers can shut a world down from the console's **Worlds** page and turn it back on with **Start**. A shutdown counts down in game, saves everyone, then exits with code 3, which systemd is told not to restart. **Start** runs `systemctl start` for the world's unit, which a polkit rule allows the `rs` user for world units only. A fresh setup gets the exit code from the service file above and each world's `unit` from `admin-worlds.json`. Every us-east still needs the polkit rule, new or old, so run this once on **us-east**:
 
@@ -639,7 +683,7 @@ The `grep` count must equal the number of worlds before the restart: a world wit
 
 A shut-down world comes back when the server itself reboots, since every enabled world starts at boot. To keep one off through a reboot, also run `sudo systemctl disable rs-world@N`, and `enable` it again once it's back. Worlds still on a build from before shutdowns ignore them and just reboot.
 
-### Grafana Cloud on us-east and db
+### 4i. Grafana Cloud on us-east and db
 
 Grafana Alloy on us-east ships every `rs-world@<node>` journal and the worlds' metrics, plus the host's CPU, RAM and disk, to Grafana Cloud's free tier. Its config comes in the release as `grafana/config.alloy` and already lists worlds 10 to 13.
 
@@ -694,7 +738,7 @@ Check it end to end before opening the doors: register two accounts on the websi
 
 ## Step 6: Website, DNS records and TLS
 
-nginx on db and us-east terminates HTTPS with one Cloudflare Origin Certificate and forwards to the local process: `rs-web` on db, and each world's HTTP port on us-east. The browser loads a world's page from `[https://wN.rustcity.org](https://wN.rustcity.org)`, and the web client then opens `wss://` back to that same host, so each world needs its own HTTPS name.
+nginx on db and us-east terminates HTTPS with one Cloudflare Origin Certificate and forwards to the local process: `rs-web` on db, and each world's HTTP port on us-east. The browser loads a world's page from `https://wN.rustcity.org`, and the web client then opens `wss://` back to that same host, so each world needs its own HTTPS name.
 
 ### 6a. Certificate (once)
 
@@ -920,6 +964,8 @@ In **Cloudflare** (not your server host): **DNS → Records → Add record**, on
 | A | `w3` | us-east's public IPv4 |
 | A | `w4` | us-east's public IPv4 |
 
+Step 7 later points `w1`-`w4` at edge with Proxied off. These proxied records are also the rollback if edge goes down (7i).
+
 Check from your PC:
 
 ```bash
@@ -927,7 +973,7 @@ curl -sI https://rustcity.org | head -1          # HTTP/2 200
 curl -sI https://w1.rustcity.org | head -1       # HTTP/2 302 (redirect to the client page)
 ```
 
-Then open `[https://rustcity.org](https://rustcity.org)`: the world select should list 4 worlds, online once each has sent a heartbeat.
+Then open <https://rustcity.org>: the world select should list 4 worlds, online once each has sent a heartbeat.
 
 ### 6e. Cloudflare hardening
 
@@ -940,47 +986,278 @@ Three Cloudflare settings cover what nginx can't: HTTPS only, HSTS, and a rate l
 (http.host in {"rustcity.org" "www.rustcity.org"} and (starts_with(http.request.uri.path, "/hiscore") or starts_with(http.request.uri.path, "/index_lite") or starts_with(http.request.uri.path, "/news") or starts_with(http.request.uri.path, "/create")))
 ```
 
+## Step 7: Game relay (edge)
+
+Game traffic skips Cloudflare: `w1`-`w4` point at edge, an OVH VPS-1 in Vint Hill VA that terminates TLS and forwards to us-east over Tailscale. Cloudflare's proxy closes WebSockets when it restarts its servers; edge doesn't, and its IP is the only one players see.
+
+### 7a. Order the VPS
+
+On us.ovhcloud.com: **VPS → VPS-1** (2 vCores, 4 GB, unlimited traffic), location **US-East (Vint Hill)**, image **Ubuntu 24.04**. OVH emails a login link and a temporary password for the user `ubuntu`. From your PC:
+
+```bash
+ssh ubuntu@<edge-ip>   # asks you to change the temporary password, then disconnects
+ssh ubuntu@<edge-ip>   # log back in with the new password
+sudo -i                # become root for 7b
+```
+
+### 7b. Harden and join Tailscale
+
+On edge, as root. If apt says a reboot is required, reboot, log back in as `ubuntu` and `sudo -i` before going on.
+
+```bash
+hostnamectl set-hostname edge
+timedatectl set-timezone Etc/UTC
+grep PRETTY_NAME /etc/os-release   # must say Ubuntu 24.04
+
+apt update && apt full-upgrade -y && apt install -y unattended-upgrades curl nano
+
+adduser --gecos "" deploy && usermod -aG sudo deploy   # pick a password; sudo asks for it
+
+curl -fsSL https://tailscale.com/install.sh | sh
+tailscale up --ssh --hostname=edge   # opens a login link to approve
+```
+
+In the Tailscale admin console: **Machines** → edge → ⋯ → **Edit ACL tags** → `tag:edge`. Then in **Access controls**, make three additions:
+
+- `tagOwners`: copy the `"tag:world":` line and rename the copy to `"tag:edge":`, same owners.
+- `acls`: add `{"action": "accept", "src": ["tag:edge"], "dst": ["tag:world:80"]}`, so edge reaches only the worlds' nginx on us-east.
+- `ssh`: add `"tag:edge"` to the `dst` list of the rule that already lists `"tag:world"`.
+
+From your PC, `ssh deploy@edge` must work before going on. Then on edge, as deploy, close public SSH and set the firewall:
+
+```bash
+printf 'PermitRootLogin no\nPasswordAuthentication no\n' | sudo tee /etc/ssh/sshd_config.d/00-hardening.conf >/dev/null
+sudo sshd -t && sudo systemctl restart ssh
+
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw allow in on tailscale0
+sudo ufw allow 41641/udp
+sudo ufw allow 80,443/tcp
+sudo ufw --force enable
+sudo ufw status
+```
+
+From your PC, `ssh -o ConnectTimeout=5 ubuntu@<edge-ip>` should now time out.
+
+### 7c. Certificate
+
+edge uses a Let's Encrypt certificate, issued through Cloudflare's DNS API, so it exists before any record points at edge and renews on its own. In Cloudflare: **My Profile → API Tokens → Create Token → Edit zone DNS → Use template**, Zone Resources: Include → Specific zone → `rustcity.org`. On edge, with that token:
+
+```bash
+sudo apt install -y nginx certbot python3-certbot-dns-cloudflare
+sudo mkdir -p /etc/letsencrypt
+echo 'dns_cloudflare_api_token = <TOKEN>' | sudo tee /etc/letsencrypt/cloudflare.ini >/dev/null
+sudo chmod 600 /etc/letsencrypt/cloudflare.ini
+sudo certbot certonly --cert-name worlds --dns-cloudflare --dns-cloudflare-credentials /etc/letsencrypt/cloudflare.ini \
+  -d w1.rustcity.org -d w2.rustcity.org -d w3.rustcity.org -d w4.rustcity.org \
+  --agree-tos -m contact@rustcity.org --non-interactive --deploy-hook "systemctl reload nginx"
+```
+
+### 7d. nginx on edge
+
+nginx on edge terminates TLS, puts the player's address in `X-Real-IP` and keeps its connections to us-east open between requests. Each player holds 2 connections, so the worker limit goes up from Ubuntu's 768. On edge:
+
+```bash
+sudo tee /etc/nginx/conf.d/edge.conf >/dev/null <<'EOF'
+map $http_upgrade $connection_upgrade { default upgrade; "" ""; }
+limit_conn_zone $binary_remote_addr zone=perip:10m;
+
+upstream useast {
+    server USEAST_TS:80;
+    keepalive 32;
+}
+
+server {
+    listen 80 default_server;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl default_server;
+    ssl_reject_handshake on;
+}
+
+server {
+    listen 443 ssl;
+    server_name w1.rustcity.org w2.rustcity.org w3.rustcity.org w4.rustcity.org;
+    ssl_certificate     /etc/letsencrypt/live/worlds/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/worlds/privkey.pem;
+    limit_conn perip 32;
+
+    location / {
+        proxy_pass http://useast;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+    }
+}
+EOF
+sudo rm -f /etc/nginx/sites-enabled/default
+sudo sed -i "s/USEAST_TS/$(tailscale ip -4 us-east)/" /etc/nginx/conf.d/edge.conf
+sudo sed -i 's/worker_connections 768;/worker_connections 8192;/' /etc/nginx/nginx.conf
+sudo sed -i '/^worker_processes/a worker_rlimit_nofile 20000;' /etc/nginx/nginx.conf
+grep -E 'worker_(connections|rlimit)' /etc/nginx/nginx.conf   # expect 8192 and 20000
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+A game WebSocket still gets its own connection (`Connection: upgrade`); only page and cache requests share the kept-open ones. Each request carries its own `X-Real-IP`, so players' addresses never mix.
+
+### 7e. us-east: vhosts for edge
+
+On us-east, one port-80 vhost per world that answers only edge. Port 80 is open on the tailnet only (ufw), and the worlds already read `X-Real-IP` (`--real-ip-header x-real-ip`):
+
+```bash
+EDGE=$(tailscale ip -4 edge)
+for w in 1 2 3 4; do
+sudo tee /etc/nginx/sites-available/w$w-edge.conf >/dev/null <<EOF
+server {
+    listen 80;
+    server_name w$w.rustcity.org;
+    allow $EDGE;
+    deny all;
+
+    location / {
+        proxy_pass http://127.0.0.1:$((8079 + w));
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$connection_upgrade;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$http_x_real_ip;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+    }
+}
+EOF
+sudo ln -sf /etc/nginx/sites-available/w$w-edge.conf /etc/nginx/sites-enabled/
+done
+grep -H allow /etc/nginx/sites-available/w*-edge.conf   # expect 1 allow line per file, edge's address
+grep -E 'worker_(connections|rlimit)' /etc/nginx/nginx.conf
+```
+
+us-east's nginx carries the same 2 connections per player. If the last grep shows `worker_connections 768;` and no `worker_rlimit_nofile`, run 7d's two `worker` sed lines here too. Then:
+
+```bash
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+Step 6's port-443 vhosts and ufw rules stay as they are: they serve the worlds through Cloudflare if edge is ever down (7i).
+
+### 7f. Test before DNS
+
+On edge, the Tailscale hop and the world behind it:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: w1.rustcity.org' http://$(tailscale ip -4 us-east)/   # expect 302
+tailscale ping us-east                                                                                 # expect "via <ip>:41641", not "via DERP"
+```
+
+From your PC, the whole path through edge for all 4 worlds:
+
+```bash
+for w in 1 2 3 4; do curl -s -o /dev/null -w "w$w %{http_code}\n" --resolve w$w.rustcity.org:443:<edge-ip> https://w$w.rustcity.org/; done   # expect 302 four times
+```
+
+The worlds answer only GET, so `curl -I` (a HEAD request) gets 400 even when everything works.
+
+### 7g. DNS: point the worlds at edge
+
+In Cloudflare → **DNS → Records**, for each of `w1`-`w4`: **Edit** → IPv4 address = edge's public IPv4 → Proxy status off (**DNS only**, grey cloud) → TTL **1 min** → **Save**. Delete any AAAA records for those names. `@` and `www` stay Proxied.
+
+The 1-minute TTL means a later change, such as the rollback in 7i, reaches players within about a minute. Log in on a world and check the staff console's login log shows your own address.
+
+### 7h. OVH Edge Network Firewall
+
+OVH's anti-DDoS steps in once it detects an attack; this firewall drops everything else at OVH's edge all the time. It is stateless and IPv4-only, and checks rules from priority 0 up, stopping at the first match. First, on edge, pin time sync to one server and look up the values the rules need:
+
+```bash
+sudo sed -i 's/^#\?NTP=.*/NTP=216.239.35.0/' /etc/systemd/timesyncd.conf
+sudo systemctl restart systemd-timesyncd
+sysctl net.ipv4.ip_local_port_range   # expect 32768 60999: where replies to edge's own connections arrive
+sysctl net.ipv4.tcp_syncookies        # expect 1: Linux SYN cookies on
+resolvectl dns                        # the IPv4 DNS servers on the public link; ignore tailscale0
+```
+
+Then in the OVH control panel: **Network → Public IP Addresses** → ⁝ next to edge's IP → **Configure Edge Network Firewall**. Blank cells stay blank, and Fragments stays unchecked on every rule:
+
+| Priority | Mode | Protocol | Source IP | Source port | Destination port | TCP status |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | Authorise | TCP |  |  | 32768-60999 | ESTABLISHED |
+| 1 | Authorise | TCP |  |  | 443 | None |
+| 2 | Authorise | TCP |  |  | 80 | None |
+| 3 | Authorise | UDP |  |  | 41641 |  |
+| 4 | Authorise | UDP | first DNS server from `resolvectl` | 53 |  |  |
+| 5 | Authorise | UDP | 216.239.35.0 | 123 |  |  |
+| 6 | Authorise | UDP |  | 3478 |  |  |
+| 7 | Authorise | ICMP |  |  |  |  |
+| 8 | Authorise | UDP | second DNS server, if there is one | 53 |  |  |
+| 19 | Refuse | IPv4 |  |  |  |  |
+
+Rule 0 lets in replies to edge's own connections (apt, certbot, Tailscale); rules 4-6 and 8 let in replies to DNS, time sync and Tailscale's connection checks. DNS and time sync are pinned to their servers so amplification floods from ports 53 and 123 are dropped. OVH can't SYN-proxy: SYN floods are handled by its anti-DDoS once detected and by Linux SYN cookies on edge.
+
+Turn the firewall **on**, then on edge:
+
+```bash
+sudo apt update                                          # must finish without errors
+tailscale ping us-east                                   # expect "via <ip>:41641", not "via DERP"
+timedatectl timesync-status | grep -E 'Server|Offset'   # expect 216.239.35.0 and an offset of a few ms
+```
+
+### 7i. If edge goes down
+
+edge holds no game data, so losing it costs nothing but the route. To put the worlds back on Cloudflare: in Cloudflare → **DNS → Records**, set each of `w1`-`w4` back to us-east's public IPv4 with **Proxied** on. Step 6's port-443 vhosts on us-east serve them as before, and players follow within about a minute.
+
+An uptime check on `https://w1.rustcity.org/` (Grafana or UptimeRobot) alerts you when edge stops answering. A replacement relay is 7a-7h on a new box, then 7g pointing at its IP.
+
 ## Product deployment plan
 
-Launch in four gated phases: fix the code blockers, stand up the infrastructure, run a closed beta on all 4 worlds, then open registration. No dates are set yet; each phase ends only when its gate passes.
+Launch in four gated phases. No dates are set yet; each phase ends only when its gate passes.
 
-\&#91;embedded content: launch phases · 4 phases, 3 gates\\\]
+1. Fix the code blockers.
+2. Stand up the infrastructure.
+3. Run a closed beta on all 4 worlds.
+4. Open registration.
 
 Phase 1 is all code work on your machine; nothing needs buying until its gate passes.
+
+## Operations
+
+Routine work once everything is live: shipping releases, watching health, and the security rules that stay in force.
 
 ### Release process (every update after launch)
 
 1. Merge to `main` and wait for CI to pass on rev 289. Pick a release name, e.g. `V=v0.1.14`.
-2. Run Step 4's **Build on your PC**, **Build the ether release** and **Install the release** blocks with the new `V`, but leave out the final `ln -sfn` so nothing switches yet.
+2. Run Step 4's **Build on your PC** (4b), **Build the ether release** (4c) and **Install the release** (4d) blocks with the new `V`, but leave out the final `ln -sfn` so nothing switches yet.
 3. If the release adds migrations, apply them first, on us-east. Old worlds keep running on the new schema, so every migration must be backward compatible:
 
-```bash
+   ```bash
    sudo systemd-run --pipe --wait -p User=rs -p WorkingDirectory=/opt/rs-majula/releases/$V \
      -p EnvironmentFile=/etc/rs-majula/common.env /opt/rs-majula/releases/$V/rs-server migrate
-```
+   ```
+4. Switch db and us-east to the new release (the first line on both):
 
-1. Switch db and us-east to the new release (the first line on both):
-
-```bash
+   ```bash
    sudo ln -sfn /opt/rs-majula/releases/$V /opt/rs-majula/current
    sudo cp /opt/rs-majula/current/grafana/config.alloy /etc/alloy/config.alloy && sudo systemctl reload alloy     # us-east only
    sudo cp /opt/rs-majula/current/grafana/web.alloy /etc/alloy/config.alloy && sudo systemctl reload alloy        # db only
    sudo systemctl restart rs-web     # db only
    sudo systemctl restart rs-console   # us-east only (signs staff out of the console)
-```
+   ```
+5. Restart the worlds onto it, one at a time so a members and a free world stay up. Either use the staff console (Worlds, tick the world, Reboot, 5 min; the Stagger option spaces several worlds apart), or log in as staff and type `::slowreboot 300` (players get a 5-minute countdown, then systemd restarts the world), or from the shell (no countdown, everyone saved and logged out):
 
-1. Restart the worlds onto it, one at a time so a members and a free world stay up. Either use the staff console (Worlds, tick the world, Reboot, 5 min; the Stagger option spaces several worlds apart), or log in as staff and type `::slowreboot 300` (players get a 5-minute countdown, then systemd restarts the world), or from the shell (no countdown, everyone saved and logged out):
-
-```bash
+   ```bash
    sudo systemctl restart rs-world@10
-```
+   ```
+6. Watch until all 4 show online on the world select:
 
-1. Watch until all 4 show online on the world select:
-
-```bash
+   ```bash
    systemctl status 'rs-world@*' --no-pager
    journalctl -u 'rs-world@*' -f
-```
+   ```
 
 **Rollback:** point `current` back at the previous release and restart. Migrations are additive, so the schema needs no rollback. Restore the database (Step 3) only for data corruption.
 
@@ -995,7 +1272,7 @@ sudo systemctl restart rs-web                               # db
 
 | What | How | Alert when |
 | --- | --- | --- |
-| Website and each world page | External uptime checker on `[https://rustcity.org](https://rustcity.org)` and `w1` to `w4` | Down for 2 minutes |
+| Website and each world page | External uptime checker on <https://rustcity.org> and `w1` to `w4` | Down for 2 minutes |
 | World and website liveness | Grafana alert on `up{job=~"rs-server\|rs-web"}` | Below 1 for 2 minutes |
 | Tick lag | Grafana alert on `increase(rs_tick_overruns_total[5m])` (ticks over 600ms) | Over 5 |
 | Errors | Grafana alert on the Loki query `sum(count_over_time({job=~"rs-server\|rs-web", level="ERROR"}[5m]))` | Over 0 |
@@ -1021,10 +1298,9 @@ sudo -u postgres psql rs_majula -c "SELECT node_id, players, updated_at FROM wor
 - The repo's `.keys/private.pem` is public, so us-east's install runs `patch.py` on every release: it writes a fresh 1024-bit key and patches that release's `public/289/client.js` to match. The key never leaves the server, so never copy it off or commit it. The desktop Java client keeps the repo key and can't log in. It also gives each browser its own login id, which the staff console uses to link accounts played from the same browser.
 - Release builds turn off auto-register and its free staff level. Register your account on the website, then give it staff level 3 (maintainer; 1 is moderator, 2 is admin) on db:
 
-```bash
+  ```bash
   sudo -u postgres psql rs_majula -c "UPDATE players SET staff_mod_level = 3 WHERE lower(display_name) = lower('YourName');"
-```
-
+  ```
 - The website sends `nosniff`, a referrer policy and `frame-ancestors 'self'`, so no other site can frame its pages. Each world's client page can only be framed by the website (`--site-origin`), and its WebSockets only accept pages that world served, so a copy of the client on another site can't connect.
 - Once a month, compare [Cloudflare's IP ranges](https://www.cloudflare.com/ips/) with the ufw rules (and DigitalOcean's cloud firewall 443 rule, if you use it). If Cloudflare added a range, re-run the ufw loop on both servers, which skips the rules it already has, and on DigitalOcean add it to the cloud firewall too.
 - The staff console and the worlds' admin APIs are never on the internet: the console is reachable only over the tailnet, and the admin APIs only on `127.0.0.1`. Console accounts are separate from game accounts, need an authenticator app, and lock for 15 minutes after 5 wrong passwords.
@@ -1046,3 +1322,5 @@ On DigitalOcean, expect about $235 a month plus roughly $10-15 a year for the do
 | Grafana Cloud (free tier: metrics, logs, alerts) | Free |
 
 On netcup, the two root servers' monthly prices (in netcup's customer panel) replace the db, us-east and Droplet backup rows. netcup has no server backups to pay for, and the R2 bucket for the nightly backups is free up to 10 GB.
+
+The game relay (Step 7) adds an OVH VPS-1: about $4.54/month at OVH's US list price, which assumes 12 months paid upfront.
