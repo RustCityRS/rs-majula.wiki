@@ -16,34 +16,7 @@
 
 Production is 1 domain, 3 Linux servers and 4 worlds: db runs Postgres and the website, us-east runs worlds 1-4 (worlds 1-2 members, worlds 3-4 free-to-play), and edge relays game traffic to us-east. The two code fixes this needed (`--members false` and real client IPs behind a proxy) are done.
 
-```mermaid
-flowchart TD
-    players["Players<br/>browser web client"]
-    staff["Staff PC<br/>on the tailnet"]
-
-    subgraph cloudflare["Cloudflare"]
-        dns["DNS for rustcity.org<br/>w1-w4: DNS only, point at edge<br/>rustcity.org, www: proxied"]
-        proxy["Proxy: website only<br/>TLS, HSTS, rate limit on DB pages<br/>Authenticated Origin Pulls to db"]
-    end
-
-    subgraph ovh["OVHcloud, Vint Hill VA"]
-        filter["Anti-DDoS + Edge Network Firewall<br/>lets in 80, 443 and Tailscale only"]
-        edge["edge (VPS-1)<br/>nginx: TLS, sets X-Real-IP<br/>holds no game data, replaceable"]
-    end
-
-    subgraph netcup["netcup"]
-        db["db<br/>nginx :443, Cloudflare only to rs-web<br/>Postgres 17 :5432, tailnet only<br/>nightly backups to Cloudflare R2"]
-        useast["us-east (Manassas VA)<br/>nginx :80, edge only to worlds 1-4<br/>staff console :8150, tailnet only"]
-    end
-
-    players -- "website: rustcity.org, www" --> proxy
-    proxy -- "HTTPS, origin pull certificate" --> db
-    players == "game: wss://w1-w4, DNS only" ==> filter
-    filter ==> edge
-    edge -. "Tailscale, about 3 ms" .-> useast
-    useast -. "Tailscale: 5432, 8190" .-> db
-    staff -. "Tailscale SSH" .-> netcup
-```
+<img width="1543" height="1026" alt="production network" src="https://github.com/user-attachments/assets/bcc8cc0d-0263-42f5-9454-6a883e68534f" />
 
 The worlds' traffic goes through edge and on to us-east over Tailscale; the website goes through Cloudflare's proxy to db.
 
