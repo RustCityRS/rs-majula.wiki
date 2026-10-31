@@ -474,6 +474,7 @@ RestartSec=5
 RestartPreventExitStatus=3
 SuccessExitStatus=3
 LimitNOFILE=65535
+LimitRTPRIO=49
 
 [Install]
 WantedBy=multi-user.target
@@ -482,6 +483,8 @@ sudo systemctl daemon-reload
 ```
 
 `KillSignal=SIGINT` triggers the graceful shutdown (every player saved). `--host 127.0.0.1` keeps world ports off the internet, so nginx is the only way in; that is also what makes trusting `X-Real-IP` safe.
+
+`LimitRTPRIO=49` lets each world's game tick thread take realtime priority (`SCHED_FIFO` 49), ahead of every normal thread on the box, including the other worlds' password checks. Without it the world still starts, at normal priority, and logs a warning. Don't use `CPUSchedulingPolicy=fifo` instead: it makes every thread in the world realtime.
 
 `--log-format json --no-log-file` sends each world's log only to the journal, one JSON line per event, which Alloy ships to Grafana Cloud (below). The four worlds share a working directory, so a log file there would collide. Each world also serves metrics on `127.0.0.1`, port `8170 + node` (the table above), which the firewall never exposes.
 
@@ -497,6 +500,7 @@ Start and watch:
 ```bash
 sudo systemctl enable --now rs-world@10 rs-world@11 rs-world@12 rs-world@13
 systemctl status 'rs-world@*' --no-pager
+ps -eLo tid,cls,rtprio,comm | grep engine   # expect FF 49 engine, once per world
 sudo journalctl -u rs-world@10 -f      # Ctrl+C stops watching, not the world
 ```
 
