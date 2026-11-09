@@ -13,6 +13,11 @@
    every Void line against a recording, character by character.
 7. **289**: what we port from, not proof of 2011.
 
+**Exception: dialogue text.** Dated 2011 recordings come first, then Void, then 289. The wiki often
+paraphrases, or keeps an older version of a line. Example: the April 2011 wiki's "It smells vile"
+line for eating the tutorial's drugged meat appears in no recording, while six recordings show
+2011's actual lines.
+
 When two sources disagree, the higher one wins. When nothing shows a detail, it stays as 289 had
 it, and the comment says no source was found.
 
