@@ -64,4 +64,8 @@ Unstable Foundations (the 2011 tutorial):
 - In a `while read` loop, give ffmpeg `-nostdin` or it eats the loop's input.
 - A video's own compression muddies thin text colours, so compare colours by eye against a
   known word in the same video.
-- Our scripts for this are not in the repo yet; the steps above work with any tools.
+- **The tools are in the repo.** The `recordings-matrix` skill
+  (`.claude/skills/recordings-matrix/` on `feature/647-support`) has the scripts for steps 5-12:
+  - `matrix.sh <work>` runs the dialogue states, OCR, matching and the write-up;
+  - `frames.sh <work> <tasks>` runs the task and option streams.
+  The steps also work with any other tools.

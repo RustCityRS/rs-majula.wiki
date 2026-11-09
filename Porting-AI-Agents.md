@@ -45,15 +45,27 @@ Follow the wiki's Porting guide.
 
 ## Package what works as skills
 
-Each repeated workflow becomes a Claude Code skill: a short file of steps the agent loads when
-the task matches. So far there is one: porting one piece of 289 content to 647, end to end.
+Each repeated workflow is a Claude Code skill: a short file of steps the agent loads when the task
+matches. They live in the repo, under
+[`.claude/skills/`](https://github.com/RustCityRS/rs-majula/tree/feature/647-support/.claude/skills)
+on `feature/647-support`. Claude Code picks them up for anyone working in a clone, with no setup.
 
-Next, one per page of this guide:
-- cross-referencing sources;
-- decoding recordings;
-- RuneScript traps;
-- testing;
-- git.
+| Skill | Use it to | Guide page |
+|---|---|---|
+| `port-289-647` | port one piece of content, research to pushed commit | [Porting guide](Porting-Guide) |
+| `sources-2011` | decide what 2011 did, date it, cite it | [Sources](Porting-Sources) |
+| `recordings-matrix` | decode every recording into a state matrix (with its scripts) | [Recordings](Porting-Recordings) |
+| `runescript-647` | port scripts and configs, look up the cache (with two scripts) | [RuneScript](Porting-RuneScript) |
+| `testing-647` | write deterministic tests, run the gates, check in the client | [Testing](Porting-Testing) |
+| `media-review` | record, compare with 2011, answer review notes | [Media and review](Porting-Media-and-Review) |
+| `git-pr-647` | commit, push, report regressions | [Git and PRs](Porting-Git-and-PRs) |
+
+**Keep them public-safe:**
+- paths repo-relative or passed as arguments;
+- no machine paths, accounts or credentials;
+- each skill short enough to load cheaply.
+
+When a practice changes, update the skill and its wiki page together.
 
 ## Write back what you learned
 
