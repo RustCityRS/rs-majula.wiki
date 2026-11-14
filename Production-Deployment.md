@@ -360,7 +360,7 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src \
 # package: binaries + game assets + website files
 rm -rf pkg && mkdir -p pkg/content pkg/public pkg/web
 cp target/linux/release/rs-server target/linux/release/rs-web target/linux/release/rs-console pkg/
-cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 public/mapview.js pkg/public/ && cp -r deploy/grafana pkg/ && cp deploy/patch.py pkg/
+cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 public/mapview.js pkg/public/ && cp -r deploy/grafana pkg/ && cp deploy/web/patch.py pkg/
 cp -r rs-web/templates rs-web/public rs-web/worlds.json pkg/web/
 tar -czf rs-majula-$V.tar.gz -C pkg .
 
@@ -1317,7 +1317,7 @@ sudo -u postgres psql rs_majula -c "SELECT node_id, players, updated_at FROM wor
 
 ### Security notes
 
-- The repo's `.keys/private.pem` is public, so us-east's install runs `patch.py` on every release: it writes a fresh 1024-bit key and patches that release's `public/289/client.js` to match. The key never leaves the server, so never copy it off or commit it. The desktop Java client keeps the repo key and can't log in. It also gives each browser its own login id, which the staff console uses to link accounts played from the same browser.
+- The repo's `.keys/classic/private.pem` is public, so us-east's install runs `patch.py` on every release: it writes a fresh 1024-bit key and patches that release's `public/289/client.js` to match. The key never leaves the server, so never copy it off or commit it. The desktop Java client keeps the repo key and can't log in. It also gives each browser its own login id, which the staff console uses to link accounts played from the same browser.
 - Release builds turn off auto-register and its free staff level. Register your account on the website, then give it staff level 3 (maintainer; 1 is moderator, 2 is admin) on db:
 
   ```bash
