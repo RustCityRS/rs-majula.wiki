@@ -349,7 +349,7 @@ All of these are on `main`.
 
 ### 4b. Build on your PC
 
-In Git Bash, from the repo root. The repo's `rs-web/worlds.json` stays your local dev list; production uses its own copy on db (Step 6b).
+In Git Bash, from the repo root. The repo's `crates/rs-web/worlds.json` stays your local dev list; production uses its own copy on db (Step 6b).
 
 ```bash
 V=v0.1.13    # any name for this release
