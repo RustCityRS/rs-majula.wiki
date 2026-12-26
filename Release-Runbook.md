@@ -8,7 +8,7 @@ Every release needs these four things true first:
 
 - [ ] The code is merged to `main` and CI passes on rev 289. Build from a clean checkout: `git checkout main && git pull`.
 - [ ] A release name, one higher than the last, e.g. `V=v0.1.14`. Set the same `V` in every terminal and SSH session below.
-- [ ] Any new migration in `rs-db/migrations` is backward compatible: worlds still on the old release run against the new schema until they restart.
+- [ ] Any new migration in `crates/rs-db/migrations` is backward compatible: worlds still on the old release run against the new schema until they restart.
 - [ ] Anything outside the package (systemd units, `/etc/rs-majula/*.env`, nginx) that the release needs is noted, and gets applied before step 4.
 
 **First release with the console named `rs-console` (once):** in step 4 on us-east, run this in place of `sudo systemctl restart rs-console`. It swaps the console's systemd unit, lets older releases still be rolled back to, and fixes the `rsa` alias. The data folder, `admin.env` and `admin-worlds.json` stay as they are:
