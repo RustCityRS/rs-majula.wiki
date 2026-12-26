@@ -78,7 +78,7 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src \
 rm -rf pkg && mkdir -p pkg/content pkg/public pkg/web
 cp target/linux/release/rs-server target/linux/release/rs-web target/linux/release/rs-console pkg/
 cp -r .keys pkg/ && cp -r content/289 pkg/content/ && cp -r public/289 public/mapview.js pkg/public/ && cp -r deploy/grafana pkg/ && cp deploy/web/patch.py pkg/
-cp -r rs-web/templates rs-web/public rs-web/worlds.json pkg/web/
+cp -r crates/rs-web/templates crates/rs-web/public crates/rs-web/worlds.json pkg/web/
 tar -czf rs-majula-$V.tar.gz -C pkg .
 tar -czf rs-ether-src.tar.gz --exclude=_build --exclude=deps rs-ether
 
